@@ -1527,7 +1527,87 @@ LUAmisc(){
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### --------------------------- FUNCTION to readout event log from query.lua ---------------------------- ###
+### ------------------------------ FUNCTION ReadEventLog - TR-064 Protocol ------------------------------ ###
+### ----------------- query.lua does not return the event log anymore since FRITZ!OS 8.25 --------------- ###
+### ----------------------------------------------------------------------------------------------------- ###
+
+# Reads the log from stdin and prints one entry per line, oldest entry first. Supported formats:
+#   - Event list of X_AVM-DE_GetDeviceLogPath (<date>, <time> and <msg> per entry)
+#   - SOAP response of GetDeviceLog (one entry per line in <NewDeviceLog>)
+formatEventLog() {
+	# The text contains names chosen by devices in the network (incl. guests), so it can't be trusted:
+	#   - Control characters are removed, otherwise they could send escape sequences to the terminal
+	#   - Entries are split before decoding and entities like &#10; are not decoded, otherwise
+	#     a device name could fake additional entries
+	LC_ALL=C tr -d '\000-\011\013-\037\177' | \
+	LC_ALL=C sed $'s/\xc2[\x80-\x9f]/?/g' | \
+	LC_ALL=C awk '
+		function value(tag,   start, end) {
+			start = index($0, "<" tag ">") + length(tag) + 2
+			end = index($0, "</" tag ">")
+			return substr($0, start, end - start)
+		}
+		!found && !message && /<date>/ { date = value("date") }
+		!found && !message && /<time>/ { time = value("time") }
+		!found && !message && (start = index($0, "<msg>")) { message = 1; text = ""; $0 = substr($0, start + length("<msg>")) }
+		message {
+			end = index($0, "</msg>")
+			if (end) $0 = substr($0, 1, end - 1)
+			text = text (text == "" ? "" : " ") $0
+			if (end) { entries[++n] = date " " time " " text; message = 0 }
+			next
+		}
+		!found && (start = index($0, "<NewDeviceLog>")) { found = 1; $0 = substr($0, start + length("<NewDeviceLog>")) }
+		found {
+			end = index($0, "</NewDeviceLog>")
+			if (end) $0 = substr($0, 1, end - 1)
+			if ($0 ~ /[^ ]/) entries[++n] = $0
+			if (end) exit
+		}
+		END {
+			for (i = n; i > 0; i--) {
+				entry = entries[i]
+				gsub(/&lt;/, "<", entry); gsub(/&gt;/, ">", entry)
+				gsub(/&quot;|&#34;/, "\"", entry); gsub(/&apos;|&#39;/, "\047", entry)
+				gsub(/&amp;/, "\\&", entry) # Has to be the last one
+				print entry
+			}
+		}'
+}
+
+# Sends an action without parameters to the DeviceInfo service
+deviceInfoRequest() {
+	local uri="urn:dslforum-org:service:DeviceInfo:1"
+	soap_request "/upnp/control/deviceinfo" "$uri" "$1" "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$1 xmlns:u='$uri'></u:$1></s:Body></s:Envelope>"
+}
+
+ReadEventLog() {
+	local path response log
+
+	# Returns the path to the complete log, e.g. /devicelog.lua?sid=...
+	path=$(deviceInfoRequest "X_AVM-DE_GetDeviceLogPath" | sed -n 's/.*<NewDeviceLogPath>\(.*\)<\/NewDeviceLogPath>.*/\1/p' | sed 's/&amp;/\&/g')
+	if [ -n "$path" ]; then
+		response=$(curl -s -m 25 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$path")
+	fi
+
+	# Fallback for devices without this action. Some devices only return the latest entry here.
+	if [[ "$response" != *"<DeviceLog"* ]]; then
+		response=$(deviceInfoRequest "GetDeviceLog")
+	fi
+
+	if [[ "$response" != *"<DeviceLog"* ]] && [[ "$response" != *"<NewDeviceLog"* ]]; then
+		echo "Error: The event log could not be read. Please check the IP address, username and password." >&2
+		return 1
+	fi
+
+	log=$(formatEventLog <<< "$response")
+
+	echo "Event Log of FritzBox:"
+	if [ -n "$log" ]; then echo "$log"; else echo "(no entries)"; fi
+}
+
+### ----------------------------------------------------------------------------------------------------- ###
+### ---------------------------- FUNCTION to reset the event log via data.lua --------------------------- ###
 ### ----------------------------- Here the TR-064 protocol cannot be used. ------------------------------ ###
 ### ----------------------------------------------------------------------------------------------------- ###
 ### ---------------------------------------- AHA-HTTP-Interface ----------------------------------------- ###
@@ -1539,19 +1619,7 @@ LUAmisc_Log(){
 	getSID
 
 	# This could be extended in the future to also get other information
-	if [ "$option2" == "ReadLog" ]; then
-		# Readout the event log of the Fritz!Box
-		
-		log=$(curl -k -s -G "http://$BoxIP/query.lua" \
-			-d "mq_log=logger:status/log" \
-			-d "sid=$SID" | \
-			jq -r '.mq_log[] | .[0]' | \
-			tail -r)
-		
-		echo "Event Log of FritzBox:"
-		echo "$log"
-
-	elif [ "$option2" == "ResetLog" ]; then
+	if [ "$option2" == "ResetLog" ]; then
 		reset=$(curl -s "http://$BoxIP/data.lua" --compressed --data "xhr=1&sid=$SID&lang=de&page=log&xhrId=del&del=1&useajax=1&no_sidrenew=")
 		
 		if [[ "$reset" == *"Ereignisse wurden gelöscht"* ]]; then
@@ -3290,7 +3358,8 @@ else
 		else IpSecVPNstate "$option2" "$option3";
 		fi
 	elif [ "$option1" = "MISC_LUA" ]; then
-		if [ "$option2" = "ReadLog" ] || [ "$option2" = "ResetLog" ]; then LUAmisc_Log
+		if [ "$option2" = "ReadLog" ]; then ReadEventLog
+		elif [ "$option2" = "ResetLog" ]; then LUAmisc_Log
 		else LUAmisc "$option2";
 		fi
 	elif [ "$option1" = "TAM" ]; then
