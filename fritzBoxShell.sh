@@ -26,6 +26,12 @@ version=1.2.0
 dir=$(dirname "$0")
 
 DIRECTORY=$(cd "$dir" && pwd)
+# Optional: without this file only arguments, environment variables and fritzBoxShellConfig.sh are used
+if [ -f "$DIRECTORY/fritzBoxShellCredentials.sh" ]; then
+  source "$DIRECTORY/fritzBoxShellCredentials.sh"
+  loadCredentials
+fi
+# Fills everything which is still empty
 source "$DIRECTORY/fritzBoxShellConfig.sh"
 
 cd "$(dirname "$0")"
@@ -161,7 +167,7 @@ getSID(){
   SID=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$location" -H 'Content-Type: text/xml; charset="utf-8"' -H "SoapAction:$uri#$action" -d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$action xmlns:u='$uri'></u:$action></s:Body></s:Envelope>" | grep "NewX_AVM-DE_UrlSID" | awk -F">" '{print $2}' | awk -F"<" '{print $1}' | awk -F"=" '{print $2}')
   
   if [ -z "$SID" ]; then
-    echo "No SID could be retrieved. Please check your password and username either by parameter or defined in the fritzBoxShellConfig.sh."
+    echo "No SID could be retrieved. Please check your username and password (save them with: ./fritzBoxShell.sh SETCREDENTIALS)."
   fi
 
 }
@@ -2904,8 +2910,7 @@ Reboot() {
 confBackup() {
 		# Check if credentials are configured
 		if [ "$BoxUSER" = "YourUser" ]; then
-			echo "Error: Please configure your Fritz!Box credentials in fritzBoxShellConfig.sh"
-			echo "Set BoxUSER and BoxPW to your actual Fritz!Box username and password"
+			echo "Error: Please save your Fritz!Box credentials first: ./fritzBoxShell.sh SETCREDENTIALS"
 			return 1
 		fi
 		
@@ -3165,6 +3170,8 @@ DisplayArguments() {
 	echo "| DEVICEBLOCK     | device name or IP address | Block internet access for a device using TR-064 HostFilter service          |"
 	echo "| DEVICEUNBLOCK   | device name or IP address | Unblock internet access for a device using TR-064 HostFilter service        |"
 	echo "|-----------------|---------------------------|-----------------------------------------------------------------------------|"
+	echo "| SETCREDENTIALS  | Box or Repeater, (FILE)   | Save username and password in the system keychain (or in a file with FILE)  |"
+	echo "| DELETECREDENTIALS | Box or Repeater         | Delete the saved username and password                                      |"
 	echo "| VERSION         |                           | Version of the fritzBoxShell.sh                                             |"
 	echo "| ACTIONS         |                           | Loop through all services and actions and make SOAP CALL                    |"
 	echo "|-----------------|---------------------------|-----------------------------------------------------------------------------|"
@@ -3202,6 +3209,10 @@ then
 			ListProfiles
 		elif [ "$option1" = "DEVICEPROFILES" ]; then
 			ListDevicesWithProfiles
+		elif [ "$option1" = "SETCREDENTIALS" ]; then
+			setCredentials
+		elif [ "$option1" = "DELETECREDENTIALS" ]; then
+			deleteCredentials
         else DisplayArguments
         fi
 else
@@ -3313,6 +3324,10 @@ else
 		controlDeviceInternet "$option2" "BLOCK";
 	elif [ "$option1" = "DEVICEUNBLOCK" ]; then
 		controlDeviceInternet "$option2" "UNBLOCK";
+	elif [ "$option1" = "SETCREDENTIALS" ]; then
+		setCredentials "$option2" "$option3";
+	elif [ "$option1" = "DELETECREDENTIALS" ]; then
+		deleteCredentials "$option2";
 	else DisplayArguments
 	fi
 fi

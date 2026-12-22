@@ -1,2 +1,4 @@
 
 .DS_Store
+# Fritz!Box configuration backups (BACKUP action)
+*.export

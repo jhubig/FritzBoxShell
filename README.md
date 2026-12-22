@@ -67,11 +67,29 @@ sudo apt-get install jq
 sudo apt-get install xmlstarlet
 ```
 
+## Saving username and password
+
+```
+./fritzBoxShell.sh SETCREDENTIALS            # Fritz!Box
+./fritzBoxShell.sh SETCREDENTIALS Repeater   # Fritz!Repeater
+./fritzBoxShell.sh DELETECREDENTIALS         # Delete them again (Box or Repeater)
+```
+
+The credentials are saved outside of the script folder, so they are never committed to git:
+
+* macOS: login keychain
+* Linux: Secret Service, e.g. GNOME Keyring (`sudo apt-get install libsecret-tools`)
+* Without a keychain: `~/.config/fritzBoxShell/credentials`. This file is **not encrypted**, but only readable by your user.
+
+A keychain is often locked or not available in SSH sessions, cron jobs or services (e.g. iOS Shortcuts via SSH, telegraf). Use the file there: `./fritzBoxShell.sh SETCREDENTIALS Box FILE`. Run the command as the same user which runs the script.
+
+Username and password in `fritzBoxShellConfig.sh` are still supported, so existing setups keep working. Saved credentials take precedence over this file. It is not recommended for passwords, because they are stored in clear text and the file is tracked by git. All other settings (IP addresses, backup folder and filename) are still configured there.
+
 ## Arguments/Enviroments
 
 You can use variables or arguments. However, arguments are visible in the process list and are therefore not recommended for passwords.
 
-If these arguments or environment variables are not set, then the values from the fritzBoxShellConfig.sh are used.
+If these arguments or environment variables are not set, then the saved credentials (see above) and finally the values from the fritzBoxShellConfig.sh are used.
 
 Here an example (This will enable the 2.4 Ghz network on the box with the following IP):
 
@@ -147,6 +165,8 @@ After the successful installation and setup following functions should be availa
 | DEVICEPROFILES | | Show devices with their current profile assignments |
 | DEVICEBLOCK | \<device_name_or_IP> | Block internet access for a device using TR-064 HostFilter service |
 | DEVICEUNBLOCK | \<device_name_or_IP> | Unblock internet access for a device using TR-064 HostFilter service |
+| SETCREDENTIALS | Box or Repeater, optional FILE | Save username and password in the system keychain (or in a file with FILE) |
+| DELETECREDENTIALS | Box or Repeater | Delete the saved username and password |
 | VERSION | \<N/A> | Version of the fritzBoxShell.sh |
 | ACTIONS | \<N/A> | Loop through all services and actions and make SOAP CALL|
 
