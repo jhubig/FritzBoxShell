@@ -23,7 +23,9 @@ counter=0
 for i in "${services[@]}"
 do
 	printf "%-20s" "${i} ${actions[$counter]}"
-	words=$(/bin/bash "$DIRECTORY/fritzBoxShell.sh" "${i}" "${actions[$counter]}" | wc -w)
+	# Unquoted on purpose: "0 GetInfo" has to be passed as two parameters
+	# shellcheck disable=SC2086
+	words=$(/bin/bash "$DIRECTORY/fritzBoxShell.sh" "${i}" ${actions[$counter]} | wc -w)
 	#echo -n $words
 	[[ "$words" -ge ${minwords[$counter]} ]] && echo "yes" || echo "no"
 	counter=$((counter+1))
@@ -32,9 +34,10 @@ done
 DI=$(/bin/bash "$DIRECTORY/fritzBoxShell.sh" DEVICEINFO 3)
 for j in 'NewModelName' 'NewSoftwareVersion'
 do
-	_DI=$(grep ${j} <<<${DI})
-	printf "%-19s %s\n" "$(cut -d' ' -f1 <<<${_DI})" "$(cut -d' ' -f2- <<<${_DI})"
+	# The quotes are required: older bash versions (e.g. 3.2 on macOS) replace line breaks by spaces otherwise
+	_DI=$(grep "${j}" <<<"${DI}")
+	printf "%-19s %s\n" "$(cut -d' ' -f1 <<<"${_DI}")" "$(cut -d' ' -f2- <<<"${_DI}")"
 done
 
 VERS=$(/bin/bash "$DIRECTORY/fritzBoxShell.sh" VERSION)
-printf "%-19s v%s\n" "$(cut -d' ' -f1 <<<${VERS})" "$(cut -d' ' -f3 <<<${VERS})"
+printf "%-19s v%s\n" "$(cut -d' ' -f1 <<<"${VERS}")" "$(cut -d' ' -f3 <<<"${VERS}")"

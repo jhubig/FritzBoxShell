@@ -38,20 +38,20 @@ The result is a list written to the console containing the names of the checked 
 As an example - the result for my Fritz!Box:
 
 ```
-WLAN_2G STATISTICS43	is working!
-WLAN_2G STATE6	is working!
-WLAN_5G STATISTICS43	is working!
-WLAN_2G STATE6	is working!
-WLAN STATE12	is working!
-LAN STATE8	is working!
-DSL STATE0	is not working!
-WAN STATE16	is working!
-LINK STATE0	is not working!
-IGDWAN STATE28	is working!
-IGDDSL STATE15	is working!
-IGDIP STATE48	is working!
-NewModelName FRITZ!Box 6490 Cable (kdg)
-NewSoftwareVersion 141.06.87
+WLAN_2G STATISTICS  yes
+WLAN_2G STATE       yes
+WLAN_5G STATISTICS  yes
+WLAN_5G STATE       yes
+WLAN STATE          yes
+LAN STATE           yes
+DSL STATE           no
+WAN STATE           yes
+LINK STATE          no
+IGDWAN STATE        yes
+IGDDSL STATE        yes
+IGDIP STATE         yes
+NewModelName        FRITZ!Box 6490 Cable (kdg)
+NewSoftwareVersion  141.06.87
 ```
 
 ## Installing, configuring and first script execution
