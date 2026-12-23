@@ -505,6 +505,14 @@ get_filtered_clients() {
 	echo "ONLINE: $(grep -c "${FS_CHAR}ONLINE$" <<< "$clients") | OFFLINE: $(grep -c "${FS_CHAR}OFFLINE$" <<< "$clients")"
 	echo
 
+	if [ "$show_ip" != "-withIP" ]; then
+		{
+			echo "Type|Client Name|MAC Address|Status" | tr '|' '\037'
+			[ -n "$clients" ] && echo "$clients"
+		} | printTable
+		return 0
+	fi
+
 	{
 		echo "Type|Client Name|IP Address|MAC Address|Status" | tr '|' '\037'
 		{ echo "$hosts"; echo "--"; echo "$clients"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
@@ -513,7 +521,7 @@ get_filtered_clients() {
 			$1 != "" {
 				# Repeaters can have another MAC address in the host list
 				address = ip["mac" toupper($3)]
-				if (address == "") address = ip["name" $2]
+				if (address == "" && $2 != "") address = ip["name" $2]
 				print $1, $2, (address == "" ? "No IP" : address), $3, $4
 			}'
 	} | printTable
