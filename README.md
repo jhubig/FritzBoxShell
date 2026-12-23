@@ -128,6 +128,7 @@ After the successful installation and setup following functions should be availa
 | WLAN | 0 or 1 or STATE | Switching ON, OFF or checking the state of the 2,4Ghz and 5 Ghz WiFi |
 | WLAN | QRCODE | Show a qr code to connect to the 2,4 and 5 Ghz and Guest WiFi |
 | WLAN | CHANGECH and \<channel> | Change channel of the 2,4 and 5 Ghz WiFi to optional \<channel> |
+| WLAN | CLIENTS | Connected WiFi clients with signal strength, speed and channel width (also for WLAN_2G, WLAN_5G, WLAN_5G_CH2 and WLAN_GUEST) |
 | COUNT | \<option> optional -withIP | Counts devices for \<option> (2.4 , 5, ETH, all) + lists optionally the IPs |
 | TAM | \<index> and GetInfo | e.g. TAM 0 GetInfo (gives info about answering machine) |
 | TAM | \<index> and ON or OFF | e.g. TAM 0 ON (switches ON the answering machine) |
@@ -210,6 +211,26 @@ NewGHz 5
 - **WiFi 5 (802.11ac)**: Up to 160 MHz channel width  
 - **WiFi 6 (802.11ax)**: Up to 160 MHz channel width
 - **WiFi 7 (802.11be)**: Up to 320 MHz channel width
+
+## Overview of connected WiFi clients
+
+`WLAN CLIENTS` lists all WiFi clients connected to the Fritz!Box, the weakest signal first. With `WLAN_2G`, `WLAN_5G`, `WLAN_5G_CH2` or `WLAN_GUEST` only the clients of this WLAN are shown. Requires `jq` and `xmlstarlet`.
+
+```bash
+./fritzBoxShell.sh WLAN CLIENTS
+
+# Example output:
+Device Name  MAC Address        IP Address      WLAN           Channel  Signal  Speed        Width
+----------------------------------------------------------------------------------------------------
+Doorbell     AA:BB:CC:DD:EE:01  192.168.178.31  2.4 GHz        7        28 %    43 Mbit/s    20 MHz
+Guest-Phone  AA:BB:CC:DD:EE:02  192.168.179.20  2.4 GHz Guest  7        55 %    144 Mbit/s   20 MHz
+Laptop       AA:BB:CC:DD:EE:03  192.168.178.40  5 GHz          40       71 %    1152 Mbit/s  160 MHz
+
+Connected WiFi clients: 3
+```
+
+- Clients connected to a repeater are not included.
+- Values that the FRITZ!OS version does not report are shown as `N/A`.
 
 ## Device Management and Profile Features
 
