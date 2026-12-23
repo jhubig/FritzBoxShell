@@ -1586,6 +1586,93 @@ WLANGUESTstatistics() {
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
+### ---------------- FUNCTION WLANclients - Overview of connected WiFi clients (Issue #70) -------------- ###
+### ----------------------------------------------------------------------------------------------------- ###
+
+# Lists the connected clients of a WLAN, the weakest signal first
+# Parameter: WLAN (all), WLAN_2G, WLAN_5G, WLAN_5G_CH2 or WLAN_GUEST
+WLANclients() {
+	local filter="$1" num index wlanLocation wlanService info type channel ghz count client clients=""
+
+	requireProfileTools || return 1
+
+	for num in 1 2 3 4; do
+		case "$filter" in
+			WLAN_2G) [ "$num" = 1 ] || continue ;;
+			WLAN_5G) [ "$num" = 2 ] || continue ;;
+			WLAN_5G_CH2) [ "$num" = 3 ] || continue ;;
+		esac
+		wlanLocation="/upnp/control/wlanconfig$num"
+		wlanService="urn:dslforum-org:service:WLANConfiguration:$num"
+
+		# The number of WLAN services depends on the model
+		info=$(tr064Request "$wlanLocation" "$wlanService" "GetInfo" | xmlstarlet sel -T -t -m "//NewChannel" -v "." -o " " -v "../NewX_AVM-DE_FrequencyBand" 2>/dev/null)
+		if [ -z "$info" ]; then
+			[ "$num" = 1 ] && echo "Error: The WiFi data could not be read. Please check the IP address, username and password." >&2 && return 1
+			continue
+		fi
+		type=$(tr064Request "$wlanLocation" "$wlanService" "X_AVM-DE_GetWLANExtInfo" | xmlstarlet sel -T -t -v "//NewX_AVM-DE_APType" 2>/dev/null)
+		if [ "$type" = "guest" ]; then
+			[ "$filter" = "WLAN" ] || [ "$filter" = "WLAN_GUEST" ] || continue
+		else
+			[ "$filter" = "WLAN_GUEST" ] && continue
+		fi
+
+		# Older FRITZ!OS versions do not report the frequency band
+		channel="${info%% *}"
+		case "${info#* }" in
+			2400) ghz="2.4 GHz" ;;
+			5000) ghz="5 GHz" ;;
+			6000) ghz="6 GHz" ;;
+			*) [ "$channel" -gt 14 ] 2>/dev/null && ghz="5 GHz" || ghz="2.4 GHz" ;;
+		esac
+		[ "$type" = "guest" ] && ghz="$ghz Guest"
+
+		count=$(tr064Request "$wlanLocation" "$wlanService" "GetTotalAssociations" | xmlstarlet sel -T -t -v "//NewTotalAssociations" 2>/dev/null)
+		for ((index = 0; index < ${count:-0}; index++)); do
+			# Empty if the client has disconnected in the meantime
+			client=$(tr064Request "$wlanLocation" "$wlanService" "GetGenericAssociatedDeviceInfo" "<NewAssociatedDeviceIndex>$index</NewAssociatedDeviceIndex>" | \
+				xmlstarlet sel -T -t -m "//NewAssociatedDeviceMACAddress" \
+				-v "normalize-space(.)" -o $'\t' \
+				-v "normalize-space(../NewAssociatedDeviceIPAddress)" -o $'\t' \
+				-v "normalize-space(../NewX_AVM-DE_SignalStrength)" -o $'\t' \
+				-v "normalize-space(../NewX_AVM-DE_Speed)" -o $'\t' \
+				-v "normalize-space(../NewX_AVM-DE_ChannelWidth)" 2>/dev/null | toFields)
+			[ -n "$client" ] && clients+="$client$FS_CHAR$ghz$FS_CHAR$channel"$'\n'
+		done
+	done
+
+	if [ -z "$clients" ]; then
+		echo "No connected WiFi clients found."
+		return 0
+	fi
+
+	loadDevices || echo "Warning: The device names could not be read." >&2
+	logoutSID
+
+	{
+		echo "Device Name|MAC Address|IP Address|WLAN|Channel|Signal|Speed|Width" | tr '|' '\037'
+		{ echo "$DEVICES"; echo "--"; printf '%s' "$clients"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
+			!clients && $0 == "--" { clients = 1; next }
+			!clients {
+				names["mac" toupper($3)] = $2
+				if ($4 != "" && $6 == "1") names["ip" $4] = $2
+				next
+			}
+			{
+				# Repeaters can use another MAC address for WiFi than in the host list
+				name = names["mac" toupper($1)]
+				if (name == "" && $2 != "") name = names["ip" $2]
+				# Clients without a reported signal strength are listed last
+				print ($3 == "" ? 999 : $3), (name == "" ? "N/A" : name), $1, ($2 == "" ? "N/A" : $2), $6, $7, \
+					($3 == "" ? "N/A" : $3 " %"), ($4 == "" ? "N/A" : $4 " Mbit/s"), (($5 == "" || $5 == "0") ? "N/A" : $5 " MHz")
+			}' | sort -n | cut -d "$FS_CHAR" -f 2-
+	} | printTable
+	echo ""
+	echo "Connected WiFi clients: $(printf '%s' "$clients" | grep -c .)"
+}
+
+### ----------------------------------------------------------------------------------------------------- ###
 ### -------------------------------- FUNCTION LANcount - TR-064 Protocol -------------------------------- ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
@@ -2866,6 +2953,8 @@ DisplayArguments() {
 	echo "| WLAN            | 0 or 1 or STATE           | Switching ON, OFF or checking the state of the 2,4Ghz and 5 Ghz WiFi        |"
 	echo "| WLAN            | QRCODE                    | Show a qr code to connect to the 2,4 and 5 Ghz WiFi                         |"
 	echo "| WLAN            | CHANGECH and <channel>    | Change channel of the 2,4 and 5 Ghz WiFi to optional <channel>              |"
+	echo "| WLAN            | CLIENTS                   | Connected WiFi clients with signal strength, speed and channel width        |"
+	echo "|                 |                           | (also for WLAN_2G, WLAN_5G, WLAN_5G_CH2 and WLAN_GUEST)                     |"
 	echo "| COUNT           | <option> optional -withIP | Counts devices for <option> (2.4 , 5, ETH, all) + lists optionally the IPs  |"
 	echo "|-----------------|---------------------------|-----------------------------------------------------------------------------|"
 	echo "| TAM             | <index> and GetInfo       | e.g. TAM 0 GetInfo (gives info about answering machine)                     |"
@@ -2979,6 +3068,7 @@ else
 			elif [ "$option1" = "WLAN_GUEST" ]; then WLANGUESTstatistics;
 			else DisplayArguments
 			fi
+		elif [ "$option2" = "CLIENTS" ]; then WLANclients "$option1";
 		else DisplayArguments
 		fi
 	elif [ "$option1" = "LAN" ]; then
