@@ -426,232 +426,97 @@ soap_request() {
         "$FRITZBOX_URL$location"
 }
 
-get_ip_from_mac() {
-    local mac=$1
-    local show_ip=$2  # Parameter that indicates whether the IP address should be retrieved
+# Mesh list of the Fritz!Box as JSON
+meshList() {
+	local path json
 
-    # If the -withIP parameter is set, retrieve the IP address
-    if [ "$show_ip" == "-withIP" ]; then
-        local SOAP_BODY='<?xml version="1.0" encoding="utf-8"?>
-        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" 
-                    s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-            <s:Body>
-                <u:GetSpecificHostEntry xmlns:u="urn:dslforum-org:service:Hosts:1">
-                    <NewMACAddress>'$mac'</NewMACAddress>
-                </u:GetSpecificHostEntry>
-            </s:Body>
-        </s:Envelope>'
+	path=$(tr064Request "$HOSTS_LOCATION" "$HOSTS_SERVICE" "X_AVM-DE_GetMeshListPath" | xmlstarlet sel -T -t -v "//NewX_AVM-DE_MeshListPath" 2>/dev/null)
+	[ -z "$path" ] && return 1
 
-        # Use curl to send the SOAP request (replace this with your actual method)
-        local response=$(soap_request "/upnp/control/hosts" "urn:dslforum-org:service:Hosts:1" "GetSpecificHostEntry" "$SOAP_BODY")
-        local ip=$(echo "$response" | xmlstarlet sel -t -v "//NewIPAddress" 2>/dev/null)
-
-        echo "$ip"
-    else
-        echo ""  # If -withIP is not set, leave the IP empty
-    fi
+	json=$(curl -s -m 60 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$path")
+	if ! jq empty <<< "$json" 2>/dev/null; then
+		# Some FRITZ!OS versions return malformed strings like "field": " """,
+		json=$(tr -d '\r' <<< "$json" | sed -e 's/\\//g' -e 's/: " """,/: "",/g' -e 's/: """,/: "",/g')
+		jq empty <<< "$json" 2>/dev/null || return 1
+	fi
+	echo "$json"
 }
 
+# Every device of the mesh list exactly once, except the Fritz!Box itself
+# One line per device: type (ETH, WLAN_2G, WLAN_5G, WLAN_6G), name, MAC, ONLINE or OFFLINE
+meshClients() {
+	meshList | jq -r '
+		def online: any(.node_links[]?; .state == "CONNECTED");
+		.nodes[]
+		| select(.mesh_role != "master")
+		# The box adds a virtual switch with an artificial MAC address if several devices share a LAN port
+		| select((.device_model == "Switch" and ((.device_mac_address // "") | test("^FA:CE:"; "i"))) | not)
+		| . as $node
+		| [.node_interfaces[]?]
+		# Only the connection to the network counts. The other interfaces of a repeater belong to its clients.
+		| (if $node.is_meshed then
+				(map(select(.type == "WLAN" and online and ((.name // "") | startswith("UPLINK")))) | .[0])
+				// (map(select(.type == "LAN" and online)) | .[0])
+			else
+				(map(select(.type == "LAN" and online)) | .[0]) // (map(select(online)) | .[0]) // .[0]
+			end)
+		| select(. != null)
+		| (.current_channel_info.primary_freq? // 0) as $freq
+		| [
+			(if .type == "LAN" then "ETH" elif $freq < 3000000 then "WLAN_2G" elif $freq < 5925000 then "WLAN_5G" else "WLAN_6G" end),
+			($node.device_name // ""),
+			(if ($node.node_interfaces | length) == 1 then .mac_address else $node.device_mac_address end // ""),
+			(if online then "ONLINE" else "OFFLINE" end)
+		] | @tsv' 2>/dev/null | toFields
+}
+
+# Parameters: filter (2.4, 5, ETH or all), -withIP (optional)
 get_filtered_clients() {
-    local filter=$1
-    local show_ip=$2  # Parameter that indicates whether the IP address should be retrieved
-
-    # Retrieve the host list
-    local SOAP_BODY='<?xml version="1.0" encoding="utf-8"?>
-    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" 
-                s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-        <s:Body>
-            <u:GetMeshListPath xmlns:u="urn:dslforum-org:service:Hosts:1" />
-        </s:Body>
-    </s:Envelope>'
-
-    local mesh_list_xml=$(soap_request "/upnp/control/hosts" "urn:dslforum-org:service:Hosts:1" "X_AVM-DE_GetMeshListPath" "$SOAP_BODY")
-    local mesh_list_path=$(echo "$mesh_list_xml" | xmlstarlet sel -t -v "//NewX_AVM-DE_MeshListPath")
-
-    if [[ -z "$mesh_list_path" ]]; then
-        echo "Error: Could not retrieve mesh list."
-        return 1
-    fi
-
-    # Retrieve the Security Port
-    location="/upnp/control/deviceinfo"
-    uri="urn:dslforum-org:service:DeviceInfo:1"
-    action="GetSecurityPort"
-    securityPort=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$location" -H 'Content-Type: text/xml; charset="utf-8"' -H "SoapAction:$uri#$action" -d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$action xmlns:u='$uri'></u:$action></s:Body></s:Envelope>" | grep NewSecurityPort | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-    
-    # Retrieve the mesh list
-    local sid=$(echo "$mesh_list_path" | grep -o 'sid=[^&]*' | cut -d'=' -f2)
-
-    local mesh_url="https://$BoxIP:$securityPort/meshlist.lua?sid=$sid"
-
-    # echo "DEBUG: Retrieving the mesh list from: $mesh_url"
-
-    # Retrieve the mesh list
-    local mesh_list_json=$(curl -s -k -m 30 --anyauth -u "$BoxUSER:$BoxPW" "$mesh_url")
-
-    # Check if the response is HTML (e.g., an error page)
-    if echo "$mesh_list_json" | grep -iq "<html>"; then
-        echo "Error: Received HTML response (likely an authentication problem)."
-        return 1
-    fi
-
-    # Check if the response is valid JSON
-    if ! echo "$mesh_list_json" | jq empty 2>/dev/null; then
-        echo "Error: Retrieved JSON data is invalid."
-        echo "DEBUG: Raw data:"
-        echo "$mesh_list_json"
-        return 1
-    fi
-
-    # Clean the JSON data and fix common Fritz!Box JSON issues
-    mesh_list_json=$(echo "$mesh_list_json" | tr -d '\r' | sed 's/\\//g')
-
-    if [ -z "$mesh_list_json" ]; then
-        echo "Error: mesh_list_json is empty!"
-        return 1
-    fi
-
-    # Additional JSON cleaning for Fritz!Box specific issues
-    # Remove trailing commas and fix common JSON syntax issues
-    mesh_list_json=$(echo "$mesh_list_json" | sed 's/,\s*}/}/g' | sed 's/,\s*]/]/g')
-    
-    # Fix specific Fritz!Box JSON issues
-    # Fix malformed quoted strings like: "field": " """, -> "field": "",
-    mesh_list_json=$(echo "$mesh_list_json" | sed 's/: " """,/: "",/g')
-    # Fix other quote issues: "field": """, -> "field": "",
-    mesh_list_json=$(echo "$mesh_list_json" | sed 's/: """,/: "",/g')
-
-    # Validate JSON before processing
-    if ! echo "$mesh_list_json" | jq empty 2>/dev/null; then
-        echo "Error: JSON data from Fritz!Box is malformed."
-        echo "Attempting to save raw data for debugging..."
-        
-        # Save raw data to a debug file
-        debug_file="tmp_rovodev_mesh_debug_$(date +%s).json"
-        echo "$mesh_list_json" > "$debug_file"
-        echo "Raw mesh data saved to: $debug_file"
-        echo "Please check this file for JSON syntax errors."
-        
-        # Try to identify the specific error location
-        error_info=$(echo "$mesh_list_json" | jq empty 2>&1 | head -1)
-        echo "JSON Error: $error_info"
-        
-        # Try to extract line 4389 if it exists
-        if echo "$error_info" | grep -q "line 4389"; then
-            echo "Problematic line 4389:"
-            sed -n '4389p' "$debug_file" 2>/dev/null || echo "Could not extract line 4389"
-        fi
-        
-        return 1
-    fi
-
-    # Filtering the devices based on the specified filter
-    local clients=""
-    echo "DEBUG: Applying filter '$filter' to the mesh list..."
+	local filter="$1" show_ip="$2" pattern clients hosts=""
 
 	case "$filter" in
-		"2.4")
-			# Filter for 2.4 GHz (only WLAN devices)
-			clients=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "WLAN" and .current_channel_info?.primary_freq < 3000000) | {mac: .node_interfaces[].mac_address, name: .device_name, type: "WLAN_2G", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-			;;
-		"5")
-			# Filter for 5 GHz (only WLAN devices)
-			clients=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "WLAN" and .current_channel_info?.primary_freq >= 5000000) | {mac: .node_interfaces[].mac_address, name: .device_name, type: "WLAN_5G", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-			;;
-		"ETH")
-			# Filter for Ethernet (only LAN devices)
-			clients=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "LAN") | {mac: .node_interfaces[].mac_address, name: .device_name, type: "ETH", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-			;;
-		"all")
-			# Clear clients variable
-			clients=""
-
-			# Filter for 2.4 GHz WLAN
-			clients+=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "WLAN" and .current_channel_info?.primary_freq < 3000000) | {mac: .node_interfaces[].mac_address, name: .device_name, type: "WLAN_2G", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-			
-
-			# Filter for 5 GHz WLAN
-			clients+=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "WLAN" and .current_channel_info?.primary_freq >= 5000000) | {mac: .node_interfaces[].mac_address, name: .device_name, type: "WLAN_5G", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-			
-
-			# Filter for Ethernet (LAN)
-			clients+=$(echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | select(.node_interfaces[] | .type == "LAN") | {mac: .node_interfaces[].mac_address, name: .device_name, type: "ETH", ip: .node_interfaces[].ip_address, status: (if (.node_interfaces[].node_links | length) > 0 then "ONLINE" else "OFFLINE" end)}')
-
-			;;
+		"2.4") pattern="^WLAN_2G" ;;
+		"5") pattern="^WLAN_[56]G" ;;
+		"ETH") pattern="^ETH" ;;
+		"all") pattern="." ;;
 		*)
 			echo "Invalid filter. Available options: 2.4, 5, ETH, all"
 			return 1
 			;;
 	esac
 
-    # Remove duplicate devices based on MAC address but display device names
-    unique_clients=$(echo "$clients" | jq -s 'map({mac, name, type, ip, status}) | unique_by(.mac)')
+	requireProfileTools || return 1
 
-    # echo "$unique_clients" > unique_clients_debug.json
+	clients=$(meshClients)
+	if [ -z "$clients" ]; then
+		echo "Error: Could not retrieve mesh list." >&2
+		return 1
+	fi
+	clients=$(awk -F "$FS_CHAR" -v pattern="$pattern" '$1 ~ pattern' <<< "$clients" | sort -t "$FS_CHAR" -k1,1 -k4,4r -k2,2)
 
-    # Only fetch IP addresses if -withIP parameter is specified (efficiency improvement)
-    if [ "$show_ip" == "-withIP" ]; then
-        echo "Fetching IP addresses for devices (this may take a moment)..."
-        
-        # Create a temporary file to avoid Windows/Cygwin jq variable issues
-        temp_clients_file=$(mktemp)
-        echo "$unique_clients" > "$temp_clients_file"
-        
-        # Get the total number of clients for progress indication
-        total_clients=$(jq 'length' "$temp_clients_file")
-        current=0
-        
-        # Process each client individually to avoid shell variable issues
-        while IFS= read -r client_json; do
-            current=$((current + 1))
-            echo "Processing device $current/$total_clients..."
-            
-            # Extract MAC address safely without shell variables in jq
-            mac=$(echo "$client_json" | jq -r '.mac')
-            
-            # Get IP address for this MAC
-            ip=$(get_ip_from_mac "$mac" "$show_ip")
-            
-            # Update the client entry with IP if found
-            if [ -n "$ip" ] && [ "$ip" != "" ]; then
-                # Update the specific client in the temp file
-                jq --arg mac "$mac" --arg ip "$ip" 'map(if .mac == $mac then .ip = $ip else . end)' "$temp_clients_file" > "${temp_clients_file}.tmp"
-                mv "${temp_clients_file}.tmp" "$temp_clients_file"
-            fi
-        done < <(jq -c '.[]' "$temp_clients_file")
-        
-        # Read the updated clients back
-        unique_clients=$(cat "$temp_clients_file")
-        rm -f "$temp_clients_file" "${temp_clients_file}.tmp"
-        
-        echo "IP address lookup completed."
-    else
-        echo "Skipping IP address lookup (use -withIP to include IP addresses)"
-    fi
+	if [ "$show_ip" = "-withIP" ]; then
+		hosts=$(hostList)
+	else
+		echo "Skipping IP address lookup (use -withIP to include IP addresses)"
+	fi
 
-	unique_clients=$(echo "$unique_clients" | jq 'sort_by(.type)')
+	echo
+	echo "Found devices: $(grep -c . <<< "$clients")"
+	echo "ONLINE: $(grep -c "${FS_CHAR}ONLINE$" <<< "$clients") | OFFLINE: $(grep -c "${FS_CHAR}OFFLINE$" <<< "$clients")"
+	echo
 
-    # Count the filtered devices (only unique)
-    local num_clients=$(echo "$unique_clients" | jq length)
-
-    # Count the ONLINE and OFFLINE devices
-    local online_count=$(echo "$unique_clients" | jq '[.[] | select(.status == "ONLINE")] | length')
-    local offline_count=$(echo "$unique_clients" | jq '[.[] | select(.status == "OFFLINE")] | length')
-
-    # Output the total number and the online/offline count
-    echo 
-	echo "Found devices: $num_clients"
-    echo "ONLINE: $online_count | OFFLINE: $offline_count"
-    echo 
-
-    # Create the header line, matching the data
-    header="Type\tClient Name\tIP Address\tMAC Address\tStatus"
-
-    # Output the devices in a format suitable for `column` (with header)
-    (
-        echo -e "$header"
-        echo "$unique_clients" | jq -r '.[] | "\(.type)\t\(.name)\t\(.ip // "No IP")\t\(.mac)\t\(.status)"'
-    ) | column -t -s $'\t'
+	{
+		echo "Type|Client Name|IP Address|MAC Address|Status" | tr '|' '\037'
+		{ echo "$hosts"; echo "--"; echo "$clients"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
+			!clients && $0 == "--" { clients = 1; next }
+			!clients { if ($4 != "") { ip["mac" toupper($3)] = $4; ip["name" $2] = $4 }; next }
+			$1 != "" {
+				# Repeaters can have another MAC address in the host list
+				address = ip["mac" toupper($3)]
+				if (address == "") address = ip["name" $2]
+				print $1, $2, (address == "" ? "No IP" : address), $3, $4
+			}'
+	} | printTable
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
@@ -739,21 +604,30 @@ loadProfiles() {
 	[ -n "$PROFILES" ]
 }
 
-# Fills DEVICES
-loadDevices() {
-	local path hosts ids
+# Host list of the Fritz!Box
+# One line per device: index, name, MAC, IP, interface, active (0/1), filter profile ID, guest (0/1)
+hostList() {
+	local path
 
 	path=$(tr064Request "$HOSTS_LOCATION" "$HOSTS_SERVICE" "X_AVM-DE_GetHostListPath" | xmlstarlet sel -T -t -v "//NewX_AVM-DE_HostListPath" 2>/dev/null)
 	[ -z "$path" ] && return 1
 
-	hosts=$(curl -s -m 60 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$path" | xmlstarlet sel -T -t -m "//Item" \
+	curl -s -m 60 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$path" | xmlstarlet sel -T -t -m "//Item" \
 		-v "normalize-space(Index)" -o $'\t' \
 		-v "normalize-space(HostName)" -o $'\t' \
 		-v "normalize-space(MACAddress)" -o $'\t' \
 		-v "normalize-space(IPAddress)" -o $'\t' \
 		-v "normalize-space(InterfaceType)" -o $'\t' \
 		-v "normalize-space(Active)" -o $'\t' \
-		-v "normalize-space(X_AVM-DE_FilterProfileID)" -n 2>/dev/null | toFields)
+		-v "normalize-space(X_AVM-DE_FilterProfileID)" -o $'\t' \
+		-v "normalize-space(X_AVM-DE_Guest)" -n 2>/dev/null | toFields
+}
+
+# Fills DEVICES
+loadDevices() {
+	local hosts ids
+
+	hosts=$(hostList)
 	[ -z "$hosts" ] && return 1
 
 	# The landevice IDs are only available in the web interface. Offline devices are in "passive".
@@ -1167,10 +1041,33 @@ controlDeviceInternet() {
 ### ----------------------------------------------------------------------------------------------------- ###
 
 LUAmisc(){
+	local lanDevices=""
+
 	# Get the a valid SID
 	getSID
 
 	overview=$(wget -O - --post-data "xhr=1&sid=$SID&page=overview&xhrId=first&noMenuRef=1" "http://$BoxIP/data.lua" 2>/dev/null)
+
+	# Since FRITZ!OS 8 the overview does not contain the devices anymore: Create the same entries from other sources
+	if [[ "$overview" != *'"type":"lan"'* ]] && [[ "$overview" != *'"type":"wlan"'* ]]; then
+		if [ "$option2" == "totalConnectionsLAN" ]; then
+			if ! lanDevices=$(countLANdevices); then
+				echo "Error: Could not retrieve the connected devices." >&2
+				logoutSID
+				return 1
+			fi
+		else
+			if ! requireProfileTools; then
+				logoutSID
+				return 1
+			fi
+			overview=$(
+				dataLuaRequest "netDev" "xhrId=all" | jq -r '.data.active[]? | select(.type == "wlan") | [.properties[]?.txt // ""] | join(" ")
+					| if test("2[,.]4 GHz") then "\"desc\":\"2,4 GHz\"" elif test("5 GHz") then "\"desc\":\"5 GHz\"" else empty end' 2>/dev/null
+				hostList | awk -F "$FS_CHAR" '$5 == "802.11" && $6 == "1" && $8 == "1" { print "\"guest\":true,\"online\"" }'
+			)
+		fi
+	fi
 
 	# This could be extended in the future to also get other information
 	if [ "$option2" == "totalConnectionsWLAN" ]; then
@@ -1196,7 +1093,7 @@ LUAmisc(){
 		# - not working on all machines - maybe linked to different jq versions - Works with 1.7 but not with 1.5 and 1.6
 		# totalConnectionsLAN=$(wget -O - --post-data "xhr=1&sid=$SID&page=overview&xhrId=first&noMenuRef=1" "http://$BoxIP/data.lua" 2>/dev/null | jq '.data.net.devices.[] | select(.type=="lan" ) | length' | wc -l)
 		
-		totalConnectionsLAN=$(echo $overview | grep -ow '"type":"lan"' | wc -l)
+		totalConnectionsLAN=${lanDevices:-$(echo $overview | grep -ow '"type":"lan"' | wc -l)}
 		echo $totalConnectionsLAN
 	fi
 
@@ -1677,92 +1574,45 @@ WLANclients() {
 ### ----------------------------------------------------------------------------------------------------- ###
 
 
-LANcount() {
-	# TR-064 service information
-	SERVICE="urn:dslforum-org:service:Hosts:1"
-	CONTROL_URL="/upnp/control/hosts"
+# Prints the number of active devices connected by cable
+countLANdevices() {
+	local hosts wlan total index entry count=0
 
-	if verify_action_availability "$CONTROL_URL" "$SERVICE" "GetHostNumberOfEntries"; then
-		# Do nothing but continue script execution
-		:
-	else
-		echo "Action '$action' cannot be executed, because it seems to be not available."
-		echo "You can try with 'fritzBoxShell.sh ACTIONS' to get a list of available services and actions."
-		return
+	hosts=$(hostList)
+	if [ -n "$hosts" ]; then
+		# The box can report WiFi devices of an access point as Ethernet, because they reach the box by cable.
+		# The mesh list shows how these devices are really connected.
+		wlan=$(meshClients | awk -F "$FS_CHAR" '$1 ~ /^WLAN/ && $4 == "ONLINE" { print $3 }')
+		{ echo "$wlan"; echo "--"; echo "$hosts"; } | awk -F "$FS_CHAR" '
+			!hosts && $0 == "--" { hosts = 1; next }
+			!hosts { wlan[toupper($1)] = 1; next }
+			# Virtual switch, added by the box if several devices share a LAN port
+			toupper($3) ~ /^FA:CE:/ && $4 == "" { next }
+			$5 == "Ethernet" && $6 == "1" && !(toupper($3) in wlan) { count++ }
+			END { print count + 0 }'
+		return 0
 	fi
 
-	total_hosts=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$CONTROL_URL" \
-		-H 'Content-Type: text/xml; charset="utf-8"' \
-		-H "SoapAction:$SERVICE#GetHostNumberOfEntries" \
-		-d "<?xml version='1.0' encoding='utf-8'?>
-		<s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'>
-		<s:Body>
-			<u:GetHostNumberOfEntries xmlns:u='$SERVICE'></u:GetHostNumberOfEntries>
-		</s:Body>
-		</s:Envelope>" | grep NewHostNumberOfEntries | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-
-	# Check if total_hosts has a valid numerical value
-	if [[ "$total_hosts" =~ ^[0-9]+$ ]]; then
-		if [ "$total_hosts" -gt 0 ]; then
-			# Maximal parallel processes
-			max_parallel=10
-			pids=()  # Array for process IDs
-
-			# Loop through all hosts and query them in parallel
-			for ((i=0; i<total_hosts; i++)); do
-				# Query the interface for each device
-				(
-					interface_type=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$CONTROL_URL" \
-						-H "Content-Type: text/xml; charset=\"utf-8\"" \
-						-H "SoapAction:$SERVICE#GetGenericHostEntry" \
-						-d "<?xml version=\"1.0\" encoding=\"utf-8\"?>
-						<s:Envelope s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\" xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">
-							<s:Body>
-								<u:GetGenericHostEntry xmlns:u=\"$SERVICE\"><NewIndex>$i</NewIndex></u:GetGenericHostEntry>
-							</s:Body>
-						</s:Envelope>" | grep NewInterfaceType | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-
-					if [[ "$interface_type" == "Ethernet" ]]; then
-						# Count Ethernet connections
-						echo 1 >> /tmp/ethernet_count.tmp
-					fi
-				) &
-
-				# Store process IDs
-				pids+=($!)
-
-				# If the number of background processes reaches the limit, we wait for the first process
-				if (( ${#pids[@]} >= max_parallel )); then
-					# Wait for one of the running processes
-					wait "${pids[0]}"
-					# Remove the first process from the array
-					pids=("${pids[@]:1}")
-				fi
-			done
-
-			wait
-
-			# Sum of Ethernet connections
-			if [[ -s /tmp/ethernet_count.tmp ]]; then
-				ethernet_count=$(wc -l < /tmp/ethernet_count.tmp | awk '{print $1}')
-			else
-				ethernet_count=0
-			fi
-
-			# Print result
-			echo "NumberOfEthernetConnections: $ethernet_count"
-
-			# Delete temporary file if it exists
-			if [[ -e /tmp/ethernet_count.tmp ]]; then
-				rm /tmp/ethernet_count.tmp
-			fi
-		else
-			echo "NumberOfEthernetConnections: 0"
+	# FRITZ!OS versions without host list or xmlstarlet not installed: one request per device
+	total=$(tr064Request "$HOSTS_LOCATION" "$HOSTS_SERVICE" "GetHostNumberOfEntries" | xmlElement "NewHostNumberOfEntries")
+	[[ "$total" =~ ^[0-9]+$ ]] || return 1
+	for ((index = 0; index < total; index++)); do
+		entry=$(tr064Request "$HOSTS_LOCATION" "$HOSTS_SERVICE" "GetGenericHostEntry" "<NewIndex>$index</NewIndex>")
+		if [ "$(xmlElement "NewInterfaceType" <<< "$entry")" = "Ethernet" ] && [ "$(xmlElement "NewActive" <<< "$entry")" = "1" ]; then
+			count=$((count + 1))
 		fi
-	else
-		echo "Error: Unable to determine the total number of hosts. Check your connection or credentials."
-		return
+	done
+	echo "$count"
+}
+
+LANcount() {
+	local count
+
+	if ! count=$(countLANdevices); then
+		echo "Error: Unable to determine the total number of hosts. Check your connection or credentials." >&2
+		return 1
 	fi
+	echo "NumberOfEthernetConnections: $count"
 }
 
 
