@@ -1451,44 +1451,89 @@ getWLANGUESTNum() {
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION get_channel_width_for_wlan - Enhancement for Issue #54 -------------- ###
-### ----------------------------- Gets WiFi channel width via AHA interface ----------------------------- ###
+### ----------------------- FUNCTION showChannelWidth - Channel width of a WiFi band --------------------- ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
-get_channel_width_for_wlan() {
-    local wlan_config=$1  # 1, 2, or 3
-    
-    # Get SID for AHA interface
-    local temp_sid=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000/upnp/control/deviceconfig" \
-        -H 'Content-Type: text/xml; charset="utf-8"' \
-        -H "SoapAction:urn:dslforum-org:service:DeviceConfig:1#X_AVM-DE_CreateUrlSID" \
-        -d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:X_AVM-DE_CreateUrlSID xmlns:u='urn:dslforum-org:service:DeviceConfig:1'></u:X_AVM-DE_CreateUrlSID></s:Body></s:Envelope>" | \
-        grep "NewX_AVM-DE_UrlSID" | awk -F">" '{print $2}' | awk -F"<" '{print $1}' | awk -F"=" '{print $2}')
-    
-    if [ -n "$temp_sid" ]; then
-        # Get channel data from AHA interface
-        local chan_data=$(wget -q -O - --post-data "xhr=1&sid=$temp_sid&page=chan&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-        
-        if [ -n "$chan_data" ] && command -v jq &> /dev/null; then
-            # Extract channel width for the specific WLAN configuration
-            local channel_width=$(echo "$chan_data" | jq -r ".data.channelInfo[$((wlan_config-1))].channelwidth // \"N/A\"" 2>/dev/null)
-            
-            if [ "$channel_width" != "N/A" ] && [ "$channel_width" != "null" ] && [ -n "$channel_width" ]; then
-                echo "NewChannelWidth $channel_width"
-                echo "NewChannelWidthMHz $channel_width"
-            else
-                # Fallback: try to get any channel width from the data
-                local fallback_width=$(echo "$chan_data" | jq -r '.data | .. | .channelwidth? // empty' 2>/dev/null | head -1)
-                if [ -n "$fallback_width" ]; then
-                    echo "NewChannelWidth $fallback_width"
-                    echo "NewChannelWidthMHz $fallback_width"
-                fi
-            fi
-        fi
-        
-        # Logout SID
-        wget -O /dev/null "http://$BoxIP/home/home.lua?sid=$temp_sid&logout=1" &>/dev/null 2>&1
-    fi
+# Arguments: number of the WLAN service, band (24ghz, 5ghz or 6ghz), channel, number of connected devices
+# NewChannelWidth(MHz)      maximum width set in the box for this channel (web interface)
+# NewChannelWidthInUseMHz   widest connection of the devices currently connected to this WLAN (TR-064)
+showChannelWidth() {
+	local wlanNum="$1" band="$2" channel="$3" associations="$4"
+	local configured="" inUse=0 width index
+
+	if ! command -v jq &> /dev/null; then
+		echo "Warning: jq is not installed on this machine, NewChannelWidth cannot be determined." >&2
+	else
+		[ -z "$SID" ] && getSID >&2
+		# Without separate bands (older FRITZ!OS) the width is only used if it is unambiguous
+		configured=$(dataLuaRequest "chan" "xhrId=all" | jq -r --arg band "$band" --arg channel "$channel" '
+			def widths: map(.channelwidth? // empty | tonumber? // empty);
+			.data as $data
+			| [$data[$band]?.channels[]?] as $channels
+			| ($channels | map(select((.value | tostring) == $channel)) | widths) as $current
+			| if ($current | length) > 0 then $current | max
+			  elif ($channels | widths | length) > 0 then $channels | widths | max
+			  elif ($data | has("24ghz") or has("5ghz") or has("6ghz")) then empty
+			  else [$data | .. | objects] | widths | unique | if length == 1 then .[0] else empty end
+			  end' 2>/dev/null)
+		logoutSID
+
+		if [ -n "$configured" ]; then
+			echo "NewChannelWidth $configured"
+			echo "NewChannelWidthMHz $configured"
+		else
+			echo "Warning: The Fritz!Box did not report a channel width for this WiFi band." >&2
+		fi
+	fi
+
+	# Older FRITZ!OS versions do not report the width of a connection, the loop ends after the first device then
+	for ((index = 0; index < ${associations:-0}; index++)); do
+		width=$(tr064Request "/upnp/control/wlanconfig$wlanNum" "urn:dslforum-org:service:WLANConfiguration:$wlanNum" "GetGenericAssociatedDeviceInfo" \
+			"<NewAssociatedDeviceIndex>$index</NewAssociatedDeviceIndex>" | sed -n 's/.*<NewX_AVM-DE_ChannelWidth>\([0-9][0-9]*\)<.*/\1/p')
+		[ -z "$width" ] && break
+		[ "$width" -gt "$inUse" ] && inUse="$width"
+	done
+	[ "$inUse" -gt 0 ] && echo "NewChannelWidthInUseMHz $inUse"
+	return 0
+}
+
+### ----------------------------------------------------------------------------------------------------- ###
+### -------------------- FUNCTION WLANbandStatistics for one WLAN service - TR-064 Protocol ------------- ###
+### ----------------------------------------------------------------------------------------------------- ###
+
+# Arguments: number of the WLAN service, GHz to assume if the box does not report the frequency band
+WLANbandStatistics() {
+		local wlanNum="$1" ghz="$2" associations channel band
+		location="/upnp/control/wlanconfig$wlanNum"
+		uri="urn:dslforum-org:service:WLANConfiguration:$wlanNum"
+		action='GetStatistics'
+
+		readout
+
+		action='GetTotalAssociations'
+		curlOutput1=""
+
+		readout
+		associations=$(awk '$1 == "NewTotalAssociations" {print $2 + 0}' <<< "$curlOutput1")
+
+		action='GetInfo'
+		curlOutput1=""
+
+		readout
+		channel=$(awk '$1 == "NewChannel" {print $2 + 0}' <<< "$curlOutput1")
+		case "$(awk '$1 == "NewX_AVM-DE_FrequencyBand" {print $2}' <<< "$curlOutput1")" in
+			2400*) ghz="2.4" ;;
+			5000*) ghz="5" ;;
+			6000*) ghz="6" ;;
+		esac
+		case "$ghz" in
+			2.4) band="24ghz" ;;
+			*) band="${ghz}ghz" ;;
+		esac
+
+		showChannelWidth "$wlanNum" "$band" "$channel" "$associations"
+
+		echo "NewGHz $ghz"
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
@@ -1496,24 +1541,7 @@ get_channel_width_for_wlan() {
 ### ----------------------------------------------------------------------------------------------------- ###
 
 WLANstatistics() {
-		location="/upnp/control/wlanconfig1"
-		uri="urn:dslforum-org:service:WLANConfiguration:1"
-		action='GetStatistics'
-
-		readout
-
-		action='GetTotalAssociations'
-
-		readout
-
-		action='GetInfo'
-
-		readout
-		
-		# Get channel width (Enhancement for Issue #54)
-		get_channel_width_for_wlan 1
-		
-		echo "NewGHz 2.4"
+		WLANbandStatistics 1 2.4
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
@@ -1521,45 +1549,15 @@ WLANstatistics() {
 ### ----------------------------------------------------------------------------------------------------- ###
 
 WLAN5statistics() {
-		location="/upnp/control/wlanconfig2"
-		uri="urn:dslforum-org:service:WLANConfiguration:2"
-		action='GetStatistics'
-
-		readout
-
-		action='GetTotalAssociations'
-
-		readout
-
-		action='GetInfo'
-
-		readout
-		
-		# Get channel width (Enhancement for Issue #54)
-		get_channel_width_for_wlan 2
-		
-		echo "NewGHz 5"
+		WLANbandStatistics 2 5
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### ------------------ FUNCTION WLANstatistics for 5 Ghz - Channel 2 - TR-064 Protocol ------------------ ###
+### ------------ FUNCTION WLANstatistics for the 3rd WLAN (5 Ghz Channel 2 or 6 Ghz) - TR-064 ------------ ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
 WLAN5statistics_ch2() {
-		location="/upnp/control/wlanconfig3"
-		uri="urn:dslforum-org:service:WLANConfiguration:3"
-		action='GetStatistics'
-
-		readout
-
-		action='GetTotalAssociations'
-
-		readout
-
-		action='GetInfo'
-
-		readout
-		echo "NewGHz 5"
+		WLANbandStatistics 3 5
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###

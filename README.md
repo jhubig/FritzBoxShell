@@ -115,11 +115,11 @@ After the successful installation and setup following functions should be availa
 | --- | --- | --- |
 | DEVICEINFO | STATE | Show information about your Fritz!Box like ModelName, SN, etc. |
 | WLAN_2G | 0 or 1 or STATE | Switching ON, OFF or checking the state of the 2,4 Ghz WiFi |
-| WLAN_2G  | STATISTICS | Statistics for the 2,4 Ghz WiFi with channel width info (20/40/80/160/320 MHz) |
+| WLAN_2G  | STATISTICS | Statistics for the 2,4 Ghz WiFi including the channel width in MHz |
 | WLAN_2G | QRCODE | Show a qr code to connect to the 2,4 Ghz WiFi |
 | WLAN_2G | CHANGECH and \<channel> | Change channel of the 2,4 Ghz WiFi to optional \<channel> (random if absent) |
 | WLAN_5G | 0 or 1 or STATE | Switching ON, OFF or checking the state of the 5 Ghz WiFi |
-| WLAN_5G  | STATISTICS | Statistics for the 5 Ghz WiFi with channel width info (20/40/80/160/320 MHz) |
+| WLAN_5G  | STATISTICS | Statistics for the 5 Ghz WiFi including the channel width in MHz |
 | WLAN_5G | QRCODE | Show a qr code to connect to the 5 Ghz WiFi |
 | WLAN_5G | CHANGECH and \<channel> | Change channel of the 5 Ghz WiFi to optional \<channel> (random if absent) |
 | WLAN_GUEST | 0 or 1 or STATE | Switching ON, OFF or checking the state of the Guest WiFi |
@@ -178,9 +178,14 @@ The script now includes **WiFi channel width information** in WLAN statistics, s
 
 | Command | Enhanced Output | Supported Widths |
 |---------|----------------|------------------|
-| `WLAN_2G STATISTICS` | Includes channel width for 2.4 GHz | 20, 40, 80, 160, 320 MHz |
-| `WLAN_5G STATISTICS` | Includes channel width for 5 GHz | 20, 40, 80, 160, 320 MHz |
-| `WLAN_5G_CH2 STATISTICS` | Includes channel width for 5 GHz (2nd channel) | 20, 40, 80, 160, 320 MHz |
+| `WLAN_2G STATISTICS` | Includes channel width for 2.4 GHz | 20, 40 MHz |
+| `WLAN_5G STATISTICS` | Includes channel width for 5 GHz | 20, 40, 80, 160 MHz |
+| `WLAN_5G_CH2 STATISTICS` | Includes channel width for the 3rd WLAN of the box (2nd 5 GHz channel or 6 GHz) | 20, 40, 80, 160, 320 MHz |
+
+| Value | Meaning |
+|-------|---------|
+| `NewChannelWidth`, `NewChannelWidthMHz` | Maximum width set in the box for the current channel. Requires `jq`. |
+| `NewChannelWidthInUseMHz` | Widest connection of all devices currently connected to this WLAN. Missing if no device is connected or if FRITZ!OS does not report it. |
 
 ### Sample Output with Channel Width
 
@@ -193,8 +198,9 @@ NewTotalPacketsSent 2310897349
 NewTotalPacketsReceived 3406343562
 NewTotalAssociations 5
 NewChannel 40
-NewChannelWidth 320          # NEW: Channel width in MHz
-NewChannelWidthMHz 320       # NEW: Explicit MHz unit
+NewChannelWidth 160          # Maximum width set in the box
+NewChannelWidthMHz 160       # Same value, explicit MHz unit
+NewChannelWidthInUseMHz 80   # Widest connection currently in use
 NewGHz 5
 ```
 
