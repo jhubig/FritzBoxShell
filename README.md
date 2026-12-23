@@ -103,8 +103,8 @@ Here an example (This will enable the 2.4 Ghz network on the box with the follow
 | RepeaterIP | --repeaterip | IP or DNS of FritzRepeater |
 | RepeaterUSER | --repeateruser | Usually on Fritz!Repeater no User is existing. Can be left empty. |
 | RepeaterPW | --repeaterpw | Password for user. |
-| backupConfFolder | --backupconffolder | Folder in which the backup is stored in case you create a backup of the FritzBox conf (see BACKUP param). |
-| backupConfFilename | --backupconffilename | Filename for the backup of the FritzBox conf (see BACKUP param). |
+| backupConfFolder | --backupconffolder | Folder in which the backup is stored in case you create a backup of the FritzBox conf (see BACKUP param). The folder must exist and the value must end with `/`, e.g. `./bak/`. |
+| backupConfFilename | --backupconffilename | Name for the backup of the FritzBox conf (see BACKUP param), without `.export`. Date and time are always put in front of it: `--backupconffilename "192.168.178.1"` results in `20261003_131432_192.168.178.1.export`. |
 
 
 ## Usage
