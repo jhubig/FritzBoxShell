@@ -159,7 +159,7 @@ After the successful installation and setup following functions should be availa
 | IGDMetaData | STATE or \<filename> | Full unformatted output of igddesc.xml to console or file |
 | BACKUP | <password_for_backup> | Parameter <password> to define a password for your conf file |
 | KIDS | userid and true|false | Block / unblock internet access for certain machine |
-| SETPROFILE | dev devname profile | Put a device (name and id) into a profile |
+| SETPROFILE | \<device> and \<profile> | Put a device (name, MAC, IP or LAN-Dev-ID) into a profile (name or ID) |
 | LISTDEVICES | | List all known devices with name, MAC, IP, device ID and profile info |
 | LISTPROFILES | | List available filter profiles for use with SETPROFILE |
 | DEVICEPROFILES | | Show devices with their current profile assignments |
@@ -214,8 +214,8 @@ The script includes enhanced device management capabilities for comprehensive ne
 | Command | Description | Example Output |
 |---------|-------------|----------------|
 | `LISTDEVICES` | Lists all known devices with comprehensive information | Shows device ID, name, MAC, IP, interface type, status, and profile |
-| `LISTPROFILES` | Lists available filter profiles for parental controls | Shows profile ID, name, and description for use with SETPROFILE |
-| `DEVICEPROFILES` | Shows devices with their current profile assignments | Combined view of devices and their assigned profiles |
+| `LISTPROFILES` | Lists available filter profiles for parental controls | Shows profile ID, name and type for use with SETPROFILE |
+| `DEVICEPROFILES` | Shows devices with their current profile assignments | Active devices with their profile ID and name |
 
 ### Usage Examples
 
@@ -229,37 +229,37 @@ The script includes enhanced device management capabilities for comprehensive ne
 # Show devices with their current profile assignments
 ./fritzBoxShell.sh DEVICEPROFILES
 
-# Use device and profile information with SETPROFILE
-./fritzBoxShell.sh SETPROFILE "iPhone-15-Pro" "12345" "3"
+# Put a device into a profile (device: name, MAC, IP or LAN-Dev-ID - profile: name or ID)
+./fritzBoxShell.sh SETPROFILE "iPhone-15-Pro" "Kids-Safe"
+./fritzBoxShell.sh SETPROFILE landevice12345 filtprof6398
 ```
+
+If several devices have the same name, use the LAN-Dev-ID or the MAC address. The former syntax `SETPROFILE <name> <LAN-Dev-ID> <profile>` still works, but the name has to match the device. After the change the script checks if the device really is in the new profile and returns an error otherwise.
 
 ### Sample Output
 
 **LISTDEVICES:**
 ```
-ID  Device Name          MAC Address       IP Address      Interface  Active   LAN-Dev-ID   Profile
+No  Device Name    MAC Address        IP Address     Interface  Active  LAN-Dev-ID      Profile
 ----------------------------------------------------------------------------------------------------
-0   iPhone-15-Pro        AA:BB:CC:DD:EE:01 192.168.1.100   802.11     Yes      12345        Standard
-1   MacMiniM2Pro         AA:BB:CC:DD:EE:02 192.168.1.101   Ethernet   Yes      12346        Unrestricted
-2   Smart-TV             AA:BB:CC:DD:EE:03 192.168.1.102   Ethernet   Yes      12347        Kids-Safe
+1   iPhone-15-Pro  AA:BB:CC:DD:EE:01  192.168.1.100  802.11     Yes     landevice12345  Standard
+2   MacMiniM2Pro   AA:BB:CC:DD:EE:02  192.168.1.101  Ethernet   Yes     landevice12346  Unrestricted
+3   Smart-TV       AA:BB:CC:DD:EE:03  192.168.1.102  Ethernet   No      landevice12347  Kids-Safe
 ```
 
 **LISTPROFILES:**
 ```
-ID    Profile Name             Description
---------------------------------------------------------------------------------
-0     Standard                 Unrestricted internet access
-2     Blocked                  No internet access
-3     Kids-Safe                Filtered content for children
-4     Gaming                   Optimized for gaming with time restrictions
+Profile ID    Profile Name  Type
+----------------------------------------
+filtprof1     Standard      Standard
+filtprof2     Guest         Guest
+filtprof3     Unrestricted  Unrestricted
+filtprof6398  Kids-Safe     Personal
 ```
 
-### Performance Optimization
+### Performance
 
-The device listing commands use parallel processing for optimal performance:
-- **Fast execution**: Processes multiple devices simultaneously
-- **Reliable data**: Uses proven TR-064 protocol for accurate device information
-- **Comprehensive coverage**: Shows all known devices, including inactive ones
+All devices and profiles are read with a few requests, independent of the number of devices. Older FRITZ!OS versions don't include the profile in the device list. In this case one request per device is necessary, which can take some minutes.
 
 ### Notes:
 

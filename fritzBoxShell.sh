@@ -192,27 +192,6 @@ SetInternet(){
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION SetProfile FOR putting a device into a profiles list ---------------- ###
-### ----------------------------- Here the TR-064 protocol cannot be used. ------------------------------ ###
-### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------------------------- AHA-HTTP-Interface ----------------------------------------- ###
-### ----------------------------------------------------------------------------------------------------- ###
-
-SetProfile(){
-        # Get the a valid SID
-        getSID
-
-        # param2 = device name
-        # param3 = device ID
-        # param4 = profile ID
- 
-        wget -O /dev/null  --post-data "sid=$SID&dev_name=$option2&dev=$option3&kisi_profile=$option4&page=edit_device&apply=true" "http://$BoxIP/data.lua" 2>/dev/null
-        echo "Gerät $option2 ($option3) in Profil $option4 verschoben"
-
-}
-
-
-### ----------------------------------------------------------------------------------------------------- ###
 ### ----------- FUNCTION LEDswitch FOR SWITCHING ON OR OFF THE LEDS IN front of the Fritz!Box ----------- ###
 ### ----------------------------- Here the TR-064 protocol cannot be used. ------------------------------ ###
 ### ----------------------------------------------------------------------------------------------------- ###
@@ -676,314 +655,365 @@ get_filtered_clients() {
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION ListAllDevices - Enhanced Device Information ----------------------- ###
-### ----------------------------- Using TR-064 Protocol for comprehensive data ------------------------- ###
+### -------------------- FUNCTIONS for devices and filter profiles - TR-064 Protocol -------------------- ###
+### ------- Everything is read with a few requests, independent of the number of devices (Issue #55) ---- ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
+# Separates the fields in DEVICES and PROFILES. It can't be part of a device or profile name.
+FS_CHAR=$'\037'
+
+# One line per device:  index, name, MAC, IP, interface, active (0/1), landevice ID, filter profile ID
+DEVICES=""
+# One line per profile: filter profile ID, name, type
+PROFILES=""
+
+HOSTS_LOCATION="/upnp/control/hosts"
+HOSTS_SERVICE="urn:dslforum-org:service:Hosts:1"
+HOSTFILTER_LOCATION="/upnp/control/x_hostfilter"
+HOSTFILTER_SERVICE="urn:dslforum-org:service:X_AVM-DE_HostFilter:1"
+
+# Parameters: location, service, action and optional the XML of the action arguments
+tr064Request() {
+	soap_request "$1" "$2" "$3" "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$3 xmlns:u='$2'>$4</u:$3></s:Body></s:Envelope>"
+}
+
+# Sends a request to data.lua. Parameters: page and optional further key=value pairs
+dataLuaRequest() {
+	local page="$1" pair
+	local args=()
+	shift
+	for pair in "$@"; do args+=(--data-urlencode "$pair"); done
+	curl -s -m 60 "http://$BoxIP/data.lua" -d "xhr=1" -d "sid=$SID" -d "page=$page" ${args[@]+"${args[@]}"}
+}
+
+logoutSID() {
+	[ -n "$SID" ] && curl -s -m 5 -o /dev/null "http://$BoxIP/home/home.lua?sid=$SID&logout=1"
+	SID=""
+}
+
+requireProfileTools() {
+	local tool
+	for tool in jq xmlstarlet; do
+		if ! command -v "$tool" &> /dev/null; then
+			echo "Error: $tool is required for this action, but it is not installed on this machine." >&2
+			return 1
+		fi
+	done
+}
+
+# Converts tab separated lines to the internal format. Names are chosen by devices in the network,
+# so control characters are removed. Otherwise they could send escape sequences to the terminal.
+toFields() {
+	LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C sed $'s/\xc2[\x80-\x9f]/?/g' | tr '\t' '\037'
+}
+
+# Fills PROFILES
+loadProfiles() {
+	local xml html
+
+	xml=$(tr064Request "$HOSTFILTER_LOCATION" "$HOSTFILTER_SERVICE" "GetFilterProfiles" | xmlstarlet sel -T -t -v "//NewFilterProfileList" 2>/dev/null)
+	if [ -n "$xml" ]; then
+		# The names of the default profiles are empty, their type is used instead
+		PROFILES=$(xmlstarlet sel -T -t -m "//FilterProfile" \
+			-v "normalize-space(FilterProfileID)" -o $'\t' \
+			-v "normalize-space(Name)" -o $'\t' \
+			-v "normalize-space(FilterProfileType)" -n <<< "$xml" 2>/dev/null | \
+			toFields | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '$1 != "" { if ($2 == "") $2 = $3; print $1, $2, $3 }')
+	else
+		# Older FRITZ!OS versions: read the table of the web interface
+		[ -z "$SID" ] && getSID >&2
+		[ -z "$SID" ] && return 1
+		html=$(dataLuaRequest "kidPro")
+		PROFILES=$(tr '\t\r\n' '   ' <<< "$html" | awk '{ gsub(/<tr/, "\n<tr"); print }' | awk '
+			match($0, /filtprof[0-9]+/) {
+				id = substr($0, RSTART, RLENGTH); name = ""
+				if (match($0, /data-name="[^"]+"/)) name = substr($0, RSTART + 11, RLENGTH - 12)
+				else if (match($0, /<span[^>]*>[^<]+</)) { name = substr($0, RSTART, RLENGTH - 1); sub(/^[^>]*>/, "", name) }
+				else if (match($0, /title="[^"]+"/)) name = substr($0, RSTART + 7, RLENGTH - 8)
+				gsub(/&lt;/, "<", name); gsub(/&gt;/, ">", name); gsub(/&quot;|&#34;/, "\"", name)
+				gsub(/&apos;|&#39;/, "\047", name); gsub(/&amp;/, "\\&", name) # Has to be the last one
+				if (!seen[id]++) print id "\t" (name == "" ? id : name) "\t"
+			}' | toFields)
+	fi
+
+	[ -n "$PROFILES" ]
+}
+
+# Fills DEVICES
+loadDevices() {
+	local path hosts ids
+
+	path=$(tr064Request "$HOSTS_LOCATION" "$HOSTS_SERVICE" "X_AVM-DE_GetHostListPath" | xmlstarlet sel -T -t -v "//NewX_AVM-DE_HostListPath" 2>/dev/null)
+	[ -z "$path" ] && return 1
+
+	hosts=$(curl -s -m 60 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$path" | xmlstarlet sel -T -t -m "//Item" \
+		-v "normalize-space(Index)" -o $'\t' \
+		-v "normalize-space(HostName)" -o $'\t' \
+		-v "normalize-space(MACAddress)" -o $'\t' \
+		-v "normalize-space(IPAddress)" -o $'\t' \
+		-v "normalize-space(InterfaceType)" -o $'\t' \
+		-v "normalize-space(Active)" -o $'\t' \
+		-v "normalize-space(X_AVM-DE_FilterProfileID)" -n 2>/dev/null | toFields)
+	[ -z "$hosts" ] && return 1
+
+	# The landevice IDs are only available in the web interface. Offline devices are in "passive".
+	[ -z "$SID" ] && getSID >&2
+	if [ -n "$SID" ]; then
+		ids=$(dataLuaRequest "netDev" "xhrId=all" | jq -r '(.data.active[]?, .data.passive[]?) | [(.mac // ""), (.ipv4.ip? // ""), (.UID // "")] | @tsv' 2>/dev/null | toFields)
+	fi
+
+	DEVICES=$( { echo "$ids"; echo "--"; echo "$hosts"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
+		!hosts && $0 == "--" { hosts = 1; next }
+		!hosts { if ($1 != "") uid["mac" toupper($1)] = $3; else if ($2 != "") uid["ip" $2] = $3; next }
+		$1 != "" { print $1, $2, $3, $4, $5, $6, ($3 != "" ? uid["mac" toupper($3)] : uid["ip" $4]), $7 }')
+}
+
+# Returns the filter profile ID of a device (parameter: landevice ID) from the web interface
+readProfileFromWeb() {
+	dataLuaRequest "edit_device" "dev=$1" | jq -r '.data.vars.dev.netAccess.kisi.profiles.selected // empty' 2>/dev/null
+}
+
+# Older FRITZ!OS versions don't return the profiles in the device list, so every device has to be requested.
+loadMissingProfiles() {
+	local index name mac ip interface active uid profile result=""
+
+	awk -F "$FS_CHAR" '$8 != "" { found = 1 } END { exit !found }' <<< "$DEVICES" && return
+	[ -z "$SID" ] && return
+
+	echo "This FRITZ!OS version requires one request per device, this can take some minutes..." >&2
+	while IFS="$FS_CHAR" read -r index name mac ip interface active uid profile; do
+		[ -n "$uid" ] && profile=$(readProfileFromWeb "$uid" < /dev/null)
+		result+="$index$FS_CHAR$name$FS_CHAR$mac$FS_CHAR$ip$FS_CHAR$interface$FS_CHAR$active$FS_CHAR$uid$FS_CHAR$profile"$'\n'
+	done <<< "$DEVICES"
+	DEVICES="${result%$'\n'}"
+}
+
+# Prints lines from stdin as table, first line is the header. The columns are as wide as their longest value.
+# Not done with printf or awk, because some versions count bytes and misalign names with umlauts.
+printTable() {
+	local line i row total=0
+	local lines=() fields=() widths=()
+
+	while IFS= read -r line; do
+		lines+=("$line")
+		IFS="$FS_CHAR" read -r -a fields <<< "$line"
+		for i in "${!fields[@]}"; do
+			[ "${#fields[i]}" -gt "${widths[i]:-0}" ] && widths[i]=${#fields[i]}
+		done
+	done
+	for i in "${widths[@]}"; do total=$((total + i + 2)); done
+
+	for line in "${lines[@]}"; do
+		IFS="$FS_CHAR" read -r -a fields <<< "$line"
+		row=""
+		for i in "${!fields[@]}"; do
+			row+="${fields[i]}$(printf '%*s' "$((widths[i] - ${#fields[i]} + 2))" "")"
+		done
+		echo "${row%"${row##*[! ]}"}"
+		if [ "$total" -gt 0 ]; then # Line below the header
+			printf '%*s\n' "$((total - 2))" "" | tr ' ' '-'
+			total=0
+		fi
+	done
+}
+
+# Prints DEVICES for the output: with the profile name as additional field and without empty fields
+readableDevices() {
+	{ echo "$PROFILES"; echo "--"; echo "$DEVICES"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
+		!devices && $0 == "--" { devices = 1; next }
+		!devices { names[$1] = $2; next }
+		{
+			$9 = ($8 in names) ? names[$8] : $8
+			for (i = 2; i <= 9; i++) if ($i == "") $i = "N/A"
+			$6 = ($6 == "1") ? "Yes" : "No"
+			print
+		}'
+}
+
+loadDevicesAndProfiles() {
+	requireProfileTools || return 1
+	if ! loadDevices; then
+		echo "Error: The device list could not be read. Please check the IP address, username and password." >&2
+		logoutSID
+		return 1
+	fi
+	loadProfiles || echo "Warning: The names of the filter profiles could not be read." >&2
+}
+
 ListAllDevices() {
-    echo "Retrieving all known devices from Fritz!Box (optimized for speed)..."
-    echo ""
-    
-    # Skip mesh API for now due to parsing issues - use reliable TR-064 method
-    echo "Using parallel TR-064 approach for reliable device names..."
-    
-    # TR-064 service information
-    SERVICE="urn:dslforum-org:service:Hosts:1"
-    CONTROL_URL="/upnp/control/hosts"
-    
-    # Check if the service is available
-    if ! verify_action_availability "$CONTROL_URL" "$SERVICE" "GetHostNumberOfEntries"; then
-        echo "Error: Host service not available on this Fritz!Box"
-        return 1
-    fi
-    
-    # Get total number of known devices
-    total_hosts=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$CONTROL_URL" \
-        -H 'Content-Type: text/xml; charset="utf-8"' \
-        -H "SoapAction:$SERVICE#GetHostNumberOfEntries" \
-        -d "<?xml version='1.0' encoding='utf-8'?>
-        <s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'>
-        <s:Body>
-            <u:GetHostNumberOfEntries xmlns:u='$SERVICE'></u:GetHostNumberOfEntries>
-        </s:Body>
-        </s:Envelope>" | grep NewHostNumberOfEntries | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-    
-    if [[ ! "$total_hosts" =~ ^[0-9]+$ ]] || [ "$total_hosts" -eq 0 ]; then
-        echo "No devices found or error retrieving device count"
-        return 1
-    fi
-    
-    echo "Found $total_hosts known devices (processing in parallel for speed)..."
-    echo ""
-    
-    # Create temporary directory for parallel processing
-    temp_dir="/tmp/fritzbox_devices_$$"
-    mkdir -p "$temp_dir"
-    
-    # Get SID for profile information (once, not per device)
-    getSID 2>/dev/null
-    
-    # Get device data once if SID is available
-    device_data=""
-    if [ -n "$SID" ]; then
-        device_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=netDev&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-    fi
-    
-    # Function to process a single device (will be run in parallel)
-    process_device() {
-        local i=$1
-        local temp_dir=$2
-        local device_data=$3
-        local sid=$4
-        
-        # Get detailed information for this device
-        device_info=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$CONTROL_URL" \
-            -H "Content-Type: text/xml; charset=\"utf-8\"" \
-            -H "SoapAction:$SERVICE#GetGenericHostEntry" \
-            -d "<?xml version=\"1.0\" encoding=\"utf-8\"?>
-            <s:Envelope s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\" xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">
-                <s:Body>
-                    <u:GetGenericHostEntry xmlns:u=\"$SERVICE\"><NewIndex>$i</NewIndex></u:GetGenericHostEntry>
-                </s:Body>
-            </s:Envelope>")
-        
-        # Extract individual fields
-        device_name=$(echo "$device_info" | grep NewHostName | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-        mac_address=$(echo "$device_info" | grep NewMACAddress | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-        ip_address=$(echo "$device_info" | grep NewIPAddress | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-        interface_type=$(echo "$device_info" | grep NewInterfaceType | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-        active=$(echo "$device_info" | grep NewActive | awk -F">" '{print $2}' | awk -F"<" '{print $1}')
-        
-        # Try to get device ID and profile from the pre-fetched data
-        device_id="N/A"
-        profile_id="N/A"
-        
-        if [ -n "$device_data" ] && [ -n "$mac_address" ] && command -v jq &> /dev/null; then
-            # Get UID from netDev data
-            device_uid=$(echo "$device_data" | jq -r ".data.active[]? | select(.mac == \"$mac_address\") | .UID" 2>/dev/null)
-            if [ -n "$device_uid" ] && [ "$device_uid" != "null" ]; then
-                device_id="$device_uid"
-                
-                # Get profile information with optimized approach (only for active devices to speed up)
-                if [ -n "$sid" ] && [ "$active" = "1" ]; then
-                    # Use method with reasonable timeout for all devices
-                    device_profile_data=$(wget -q -O - --post-data "xhr=1&sid=$sid&page=edit_device&dev=$device_uid" "http://$BoxIP/data.lua" 2>/dev/null)
-                    if [ -n "$device_profile_data" ]; then
-                        profile_selected=$(echo "$device_profile_data" | jq -r '.data.vars.dev.netAccess.kisi.profiles.selected // ""' 2>/dev/null)
-                        if [ -n "$profile_selected" ] && [ "$profile_selected" != "" ] && [ "$profile_selected" != "null" ]; then
-                            # Extract profile ID from filtprofXXXX format
-                            profile_id=$(echo "$profile_selected" | sed 's/filtprof//')
-                        fi
-                    fi
-                fi
-            fi
-        fi
-        
-        # Clean up empty values
-        [ -z "$device_name" ] && device_name="Unknown"
-        [ -z "$mac_address" ] && mac_address="N/A"
-        [ -z "$ip_address" ] && ip_address="N/A"
-        [ -z "$interface_type" ] && interface_type="N/A"
-        [ -z "$active" ] && active="N/A"
-        
-        # Convert active status to readable format
-        case "$active" in
-            "1") active="Yes" ;;
-            "0") active="No" ;;
-            *) active="N/A" ;;
-        esac
-        
-        # Truncate long names for better formatting
-        if [ ${#device_name} -gt 20 ]; then
-            device_name="${device_name:0:17}..."
-        fi
-        
-        # Convert profile ID to readable name
-        if [ "$profile_id" != "N/A" ] && [ -n "$profile_id" ]; then
-            profile_name=$(getProfileName "$profile_id")
-        else
-            profile_name="N/A"
-        fi
-        
-        # Write result to temporary file (with device index for sorting)
-        printf "%d|%-20s|%-17s|%-15s|%-10s|%-8s|%-16s|%-17s\n" \
-            "$i" "$device_name" "$mac_address" "$ip_address" "$interface_type" "$active" "$device_id" "$profile_name" \
-            > "$temp_dir/device_$i.txt"
-    }
-    
-    # Export function and variables for parallel execution
-    export -f process_device getProfileName
-    export BoxUSER BoxPW BoxIP CONTROL_URL SERVICE SID
-    
-    # Create header
-    printf "%-3s %-20s %-17s %-15s %-10s %-8s %-16s %-17s\n" \
-        "ID" "Device Name" "MAC Address" "IP Address" "Interface" "Active" "LAN-Dev-ID" "Profile"
-    echo "-----------------------------------------------------------------------------------------------------------"
-    
-    # Process devices in parallel (limit concurrent jobs to avoid overwhelming the Fritz!Box)
-    max_parallel=4
-    
-    # Launch parallel jobs in batches
-    for ((i=0; i<total_hosts; i++)); do
-        # Launch background job
-        process_device "$i" "$temp_dir" "$device_data" "$SID" &
-        
-        # Limit number of parallel jobs
-        if (( (i + 1) % max_parallel == 0 )); then
-            wait  # Wait for current batch to complete
-        fi
-    done
-    
-    # Wait for any remaining jobs
-    wait
-    
-    # Collect and display results in order
-    for ((i=0; i<total_hosts; i++)); do
-        if [ -f "$temp_dir/device_$i.txt" ]; then
-            # Read the result and format it properly with consistent ID alignment
-            result=$(cat "$temp_dir/device_$i.txt")
-            # Parse the fields and reformat with proper alignment
-            IFS='|' read -r id name mac ip interface active dev_id profile <<< "$result"
-            printf "%-3s %-20s %-17s %-15s %-10s %-8s %-12s %-10s\n" \
-                "$id" "$name" "$mac" "$ip" "$interface" "$active" "$dev_id" "$profile"
-        fi
-    done
-    
-    echo ""
-    echo "Total devices: $total_hosts"
-    echo "Processing completed using parallel execution!"
-    echo ""
-    echo "Note: For actual profile assignments, use: ./fritzBoxShell.sh DEVICEPROFILES"
-    
-    # Cleanup
-    rm -rf "$temp_dir"
-    
-    # Logout the SID if it was used
-    if [ -n "$SID" ]; then
-        wget -O /dev/null "http://$BoxIP/home/home.lua?sid=$SID&logout=1" &>/dev/null
-    fi
+	loadDevicesAndProfiles || return 1
+	loadMissingProfiles
+	logoutSID
+
+	{
+		echo "No|Device Name|MAC Address|IP Address|Interface|Active|LAN-Dev-ID|Profile" | tr '|' '\037'
+		readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $1, $2, $3, $4, $5, $6, $7, $9 }'
+	} | printTable
+	echo ""
+	echo "Total devices: $(grep -c . <<< "$DEVICES")"
+}
+
+ListDevicesWithProfiles() {
+	loadDevicesAndProfiles || return 1
+	DEVICES=$(awk -F "$FS_CHAR" '$6 == "1"' <<< "$DEVICES")
+	if [ -z "$DEVICES" ]; then
+		logoutSID
+		echo "No active devices found."
+		return 0
+	fi
+	loadMissingProfiles
+	logoutSID
+
+	{
+		echo "Device Name|MAC Address|IP Address|LAN-Dev-ID|Profile ID|Profile" | tr '|' '\037'
+		readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $2, $3, $4, $7, $8, $9 }'
+	} | printTable
+	echo ""
+	echo "Active devices: $(grep -c . <<< "$DEVICES") (use LISTDEVICES to include offline devices)"
+}
+
+ListProfiles() {
+	requireProfileTools || return 1
+	if ! loadProfiles; then
+		echo "Error: The filter profiles could not be read. Please check the IP address, username and password." >&2
+		logoutSID
+		return 1
+	fi
+	logoutSID
+
+	{
+		echo "Profile ID|Profile Name|Type" | tr '|' '\037'
+		sort -t "$FS_CHAR" -k1.9n <<< "$PROFILES" | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ if ($3 == "") $3 = "N/A"; print }'
+	} | printTable
+	echo ""
+	echo "Usage: ./fritzBoxShell.sh SETPROFILE <device> <profile>"
+	echo "  <device>:  name, MAC address, IP address or LAN-Dev-ID (see LISTDEVICES)"
+	echo "  <profile>: name or ID"
+}
+
+# Prints all devices matching the LAN-Dev-ID (with or without "landevice"), MAC, IP or name
+findDevice() {
+	QUERY="$1" awk -F "$FS_CHAR" '
+		BEGIN { q = ENVIRON["QUERY"]; id = (q ~ /^[0-9]+$/) ? "landevice" q : q }
+		$7 != "" && $7 == id { byId = byId $0 "\n" }
+		toupper($3) == toupper(q) || $4 == q { byAddress = byAddress $0 "\n" }
+		$2 == q { byName = byName $0 "\n" }
+		END { printf "%s", (byId != "" ? byId : (byAddress != "" ? byAddress : byName)) }' <<< "$DEVICES"
+}
+
+# Prints all profiles matching the ID (with or without "filtprof") or name
+findProfile() {
+	QUERY="$1" awk -F "$FS_CHAR" '
+		BEGIN { q = ENVIRON["QUERY"]; id = (q ~ /^[0-9]+$/) ? "filtprof" q : q }
+		$1 == id { byId = byId $0 "\n" }
+		$2 == q { byName = byName $0 "\n" }
+		END { printf "%s", (byId != "" ? byId : byName) }' <<< "$PROFILES"
+}
+
+# Returns the current profile ID. Parameters: MAC, IP and landevice ID of the device
+readCurrentProfile() {
+	local profile=""
+	if loadDevices; then
+		profile=$(MAC="$1" IP="$2" awk -F "$FS_CHAR" '(ENVIRON["MAC"] != "") ? $3 == ENVIRON["MAC"] : $4 == ENVIRON["IP"] { print $8; exit }' <<< "$DEVICES")
+	fi
+	[ -z "$profile" ] && [ -n "$3" ] && [ -n "$SID" ] && profile=$(readProfileFromWeb "$3")
+	echo "$profile"
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION ListAllDevicesUltraFast - Using Mesh API -------------------------- ###
-### ----------------------------- Leverages existing optimized mesh functionality ---------------------- ###
+### ---------------------- FUNCTION SetProfile FOR putting a device into a profiles list ---------------- ###
+### --------- Uses TR-064, for older FRITZ!OS versions and devices without IP the web interface --------- ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
-ListAllDevicesUltraFast() {
-    # Use the existing optimized mesh API which gets all devices in one call
-    
-    # Get SID for profile information
-    getSID 2>/dev/null
-    
-    # Get all devices using the mesh API (much faster)
-    SERVICE="urn:dslforum-org:service:Hosts:1"
-    CONTROL_URL="/upnp/control/hosts"
-    
-    # Get mesh list path
-    SOAP_BODY='<?xml version="1.0" encoding="utf-8"?>
-    <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" 
-                s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-        <s:Body>
-            <u:GetMeshListPath xmlns:u="urn:dslforum-org:service:Hosts:1" />
-        </s:Body>
-    </s:Envelope>'
+# Parameters: <device> <profile> or <device name> <device ID> <profile>
+SetProfile() {
+	if [ -z "$1" ] || [ -z "$2" ]; then
+		echo "Usage: ./fritzBoxShell.sh SETPROFILE <device> <profile>" >&2
+		return 1
+	fi
+	loadDevicesAndProfiles || return 1
+	setProfileOfDevice "$@"
+	local rc=$?
+	logoutSID
+	return $rc
+}
 
-    mesh_list_xml=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$CONTROL_URL" \
-        -H 'Content-Type: text/xml; charset="utf-8"' \
-        -H "SoapAction:urn:dslforum-org:service:Hosts:1#X_AVM-DE_GetMeshListPath" \
-        -d "$SOAP_BODY" 2>/dev/null)
-    
-    mesh_list_path=$(echo "$mesh_list_xml" | xmlstarlet sel -t -v "//NewX_AVM-DE_MeshListPath" 2>/dev/null)
+setProfileOfDevice() {
+	local device="$1" expectedName="" profile="$2"
+	local matches name mac ip uid current profileId profileName response error try
 
-    if [[ -z "$mesh_list_path" ]]; then
-        return 1  # Mesh API not available
-    fi
+	if [ -n "$3" ]; then
+		expectedName="$1"; device="$2"; profile="$3"
+		# Also accept <device ID> <device name> <profile>
+		if [[ "$1" =~ ^(landevice)?[0-9]+$ ]] && [[ ! "$2" =~ ^(landevice)?[0-9]+$ ]]; then
+			expectedName="$2"; device="$1"
+		fi
+	fi
 
-    # Get security port
-    location="/upnp/control/deviceinfo"
-    uri="urn:dslforum-org:service:DeviceInfo:1"
-    action="GetSecurityPort"
-    securityPort=$(curl -s -k -m 5 --anyauth -u "$BoxUSER:$BoxPW" "http://$BoxIP:49000$location" \
-        -H 'Content-Type: text/xml; charset="utf-8"' \
-        -H "SoapAction:$uri#$action" \
-        -d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$action xmlns:u='$uri'></u:$action></s:Body></s:Envelope>" | grep NewSecurityPort | awk -F">" '{print $2}' | awk -F"<" '{print $1}' 2>/dev/null)
-    
-    # Get mesh list
-    sid=$(echo "$mesh_list_path" | grep -o 'sid=[^&]*' | cut -d'=' -f2)
-    mesh_url="https://$BoxIP:$securityPort/meshlist.lua?sid=$sid"
-    
-    mesh_list_json=$(curl -s -k -m 30 --anyauth -u "$BoxUSER:$BoxPW" "$mesh_url" 2>/dev/null)
-    
-    if ! echo "$mesh_list_json" | jq empty 2>/dev/null; then
-        return 1  # Mesh data not available
-    fi
-    
-    # Get device profile data if SID available
-    device_profile_data=""
-    if [ -n "$SID" ]; then
-        device_profile_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=netDev&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-    fi
-    
-    echo "Found devices using ultra-fast mesh API:"
-    echo ""
-    
-    # Create header
-    printf "%-3s %-20s %-17s %-15s %-10s %-8s %-12s %-10s\n" \
-        "ID" "Device Name" "MAC Address" "IP Address" "Interface" "Active" "LAN-Dev-ID" "Profile"
-    echo "----------------------------------------------------------------------------------------------------"
-    
-    # Process all devices from mesh data
-    device_count=0
-    echo "$mesh_list_json" | jq -r '.nodes[] | select(.device_name != "fritz.repeater" and .device_name != "fritz.box") | .node_interfaces[] | "\(.mac_address)|\(.ip_address // "N/A")|\(.type)|\(if (.node_links | length) > 0 then "Yes" else "No" end)|\(.device_name // "Unknown")"' 2>/dev/null | \
-    while IFS='|' read -r mac_address ip_address interface_type active device_name; do
-        
-        # Get device ID and profile from profile data if available
-        device_id="N/A"
-        profile_id="N/A"
-        
-        if [ -n "$device_profile_data" ] && [ -n "$mac_address" ] && command -v jq &> /dev/null; then
-            device_entry=$(echo "$device_profile_data" | jq -r ".data.active[]? | select(.mac == \"$mac_address\") | {id: .id, profile: .profile}" 2>/dev/null)
-            if [ -n "$device_entry" ] && [ "$device_entry" != "null" ]; then
-                device_id=$(echo "$device_entry" | jq -r '.id // "N/A"' 2>/dev/null)
-                profile_id=$(echo "$device_entry" | jq -r '.profile // "N/A"' 2>/dev/null)
-            fi
-        fi
-        
-        # Clean up values
-        [ -z "$device_name" ] && device_name="Unknown"
-        [ -z "$mac_address" ] && mac_address="N/A"
-        [ -z "$ip_address" ] && ip_address="N/A"
-        [ -z "$interface_type" ] && interface_type="N/A"
-        [ -z "$active" ] && active="N/A"
-        
-        # Map interface types
-        case "$interface_type" in
-            "WLAN") interface_type="802.11" ;;
-            "LAN") interface_type="Ethernet" ;;
-        esac
-        
-        # Truncate long names
-        if [ ${#device_name} -gt 20 ]; then
-            device_name="${device_name:0:17}..."
-        fi
-        
-        # Print device information
-        printf "%-3s %-20s %-17s %-15s %-10s %-8s %-12s %-10s\n" \
-            "$device_count" "$device_name" "$mac_address" "$ip_address" "$interface_type" "$active" "$device_id" "$profile_id"
-        
-        device_count=$((device_count + 1))
-    done
-    
-    echo ""
-    echo "Total devices: $device_count"
-    echo "Ultra-fast processing completed using mesh API!"
-    
-    # Logout the SID if it was used
-    if [ -n "$SID" ]; then
-        wget -O /dev/null "http://$BoxIP/home/home.lua?sid=$SID&logout=1" &>/dev/null
-    fi
-    
-    return 0
+	matches=$(findDevice "$device")
+	if [ -z "$matches" ]; then
+		echo "Error: Device \"$device\" not found. All devices are listed with: ./fritzBoxShell.sh LISTDEVICES" >&2
+		return 1
+	elif [ "$(grep -c . <<< "$matches")" -gt 1 ]; then
+		echo "Error: There are several devices \"$device\". Please use the LAN-Dev-ID or MAC address:" >&2
+		awk -F "$FS_CHAR" '{ print "  " $7 " " $3 " " $4 " " $2 }' <<< "$matches" >&2
+		return 1
+	fi
+	IFS="$FS_CHAR" read -r _ name mac ip _ _ uid current <<< "$matches"
+	if [ -n "$expectedName" ] && [ "$expectedName" != "$name" ]; then
+		echo "Error: The device with the ID \"$device\" is \"$name\" and not \"$expectedName\". Nothing was changed." >&2
+		return 1
+	fi
+
+	matches=$(findProfile "$profile")
+	if [ -z "$matches" ]; then
+		echo "Error: Profile \"$profile\" not found. All profiles are listed with: ./fritzBoxShell.sh LISTPROFILES" >&2
+		return 1
+	elif [ "$(grep -c . <<< "$matches")" -gt 1 ]; then
+		echo "Error: There are several profiles \"$profile\". Please use the profile ID." >&2
+		return 1
+	fi
+	IFS="$FS_CHAR" read -r profileId profileName _ <<< "$matches"
+
+	if [ "$current" = "$profileId" ]; then
+		echo "Device $name (${uid:-$mac}) is already in profile $profileName ($profileId)"
+		return 0
+	fi
+
+	error="401"
+	if [ -n "$ip" ]; then
+		response=$(tr064Request "$HOSTFILTER_LOCATION" "$HOSTFILTER_SERVICE" "AddHostEntryToFilterProfile" \
+			"<NewIPv4Address>$ip</NewIPv4Address><NewFilterProfileID>$profileId</NewFilterProfileID>")
+		if [[ "$response" == *"AddHostEntryToFilterProfileResponse"* ]]; then
+			error=""
+		elif [[ "$response" == *"<errorCode>"* ]]; then
+			error=$(sed -n 's/.*<errorCode>\([0-9]*\)<.*/\1/p' <<< "$response")
+		fi
+	fi
+
+	# 401: unknown action (older FRITZ!OS version), 714: unknown IP address
+	if [ "$error" = "401" ] || [ "$error" = "714" ]; then
+		if [ -z "$uid" ] || [ -z "$name" ] || [ -z "$SID" ]; then
+			echo "Error: The profile of this device can't be changed, because its name, IP address or LAN-Dev-ID is unknown." >&2
+			return 1
+		fi
+		# The name is part of the form and has to be the current one, otherwise the device is renamed
+		dataLuaRequest "edit_device" "dev_name=$name" "dev=$uid" "kisi_profile=$profileId" "apply=true" > /dev/null
+	elif [ -n "$error" ]; then
+		echo "Error: The Fritz!Box refused the change (error $error: $(sed -n 's/.*<errorDescription>\([^<]*\)<.*/\1/p' <<< "$response"))" >&2
+		return 1
+	fi
+
+	# The web interface doesn't report failures, so check the result
+	for try in 1 2 3; do
+		if [ "$(readCurrentProfile "$mac" "$ip" "$uid")" = "$profileId" ]; then
+			echo "Device $name (${uid:-$mac}) moved to profile $profileName ($profileId)"
+			return 0
+		fi
+		[ "$try" -lt 3 ] && sleep 1
+	done
+	echo "Error: Device $name (${uid:-$mac}) could not be moved to profile $profileName ($profileId)." >&2
+	return 1
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###
@@ -1128,358 +1158,6 @@ controlDeviceInternet() {
             ;;
     esac
 }
-
-### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION getProfileName - Helper to map profile ID to name ----------------- ###
-### ----------------------------- Maps profile IDs to human-readable names ----------------------------- ###
-### ----------------------------------------------------------------------------------------------------- ###
-
-# Global variable to cache profile names
-PROFILE_CACHE=""
-
-getProfileName() {
-    local profile_id="$1"
-    
-    # Return early for empty/invalid IDs
-    [ -z "$profile_id" ] && echo "N/A" && return
-    
-    # Try to get profile name from Fritz!Box API if we have a SID
-    if [ -n "$SID" ] && [ -z "$PROFILE_CACHE" ]; then
-        # Fetch profile data once and cache it
-        PROFILE_CACHE=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=kidPro&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-    fi
-    
-    # For custom profiles, use the SAME extraction logic as LISTPROFILES
-    if [ -n "$PROFILE_CACHE" ] && [ "$profile_id" != "1" ] && [ "$profile_id" != "2" ] && [ "$profile_id" != "3" ]; then
-        # Look for filtprof pattern for this specific profile ID
-        filtprof_entry="filtprof$profile_id"
-        
-        # Check if this filtprof exists in the data (meaning it's a real custom profile)
-        if echo "$PROFILE_CACHE" | grep -q "$filtprof_entry"; then
-            profile_name=""
-            
-            # Method 1: Extract profile name from title attribute that appears before this filtprof
-            html_segment=$(echo "$PROFILE_CACHE" | grep -o "title=\"[^\"]*\"[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*$filtprof_entry" 2>/dev/null)
-            
-            if [ -n "$html_segment" ]; then
-                profile_name=$(echo "$html_segment" | grep -o 'title="[^"]*"' | head -1 | sed 's/title="\([^"]*\)"/\1/')
-            fi
-            
-            # Method 2: If that didn't work, use the same logic as LISTPROFILES
-            if [ -z "$profile_name" ]; then
-                # Get all custom profile titles, excluding standard ones and UI elements
-                all_titles=$(echo "$PROFILE_CACHE" | grep -o 'title="[A-Za-z][^"]*"' | sed 's/title="\([^"]*\)"/\1/' | grep -v "Bearbeiten\|Löschen\|Online-Zeit\|Geteiltes\|Filter\|Gesperrte\|Standard\|Guest\|Unrestricted\|Gast\|Unbeschränkt")
-                
-                # Create a mapping of filtprof entries to profile names
-                # Get all filtprof entries and match them with profile names in order
-                all_filtprofs=$(echo "$PROFILE_CACHE" | grep -o "filtprof[0-9]\{4,\}" | sed 's/filtprof//' | sort -n)
-                
-                # Find the position of our profile_id in the sorted list
-                position=1
-                for fid in $all_filtprofs; do
-                    if [ "$fid" = "$profile_id" ]; then
-                        profile_name=$(echo "$all_titles" | sed -n "${position}p")
-                        break
-                    fi
-                    position=$((position + 1))
-                done
-            fi
-            
-            # If we found a valid custom profile name, return it
-            if [ -n "$profile_name" ] && [ "$profile_name" != "Online-Zeit" ] && [ "$profile_name" != "Geteiltes Budget" ] && [ "$profile_name" != "Filter" ] && [ "$profile_name" != "Gesperrte Anwendungen" ]; then
-                echo "$profile_name"
-                return
-            fi
-        fi
-    fi
-    
-    # Fallback to common Fritz!Box default profile names
-    case "$profile_id" in
-        "1") echo "Standard" ;;
-        "2") echo "Guest" ;;
-        "3") echo "Unrestricted" ;;
-        "0"|"") echo "Default" ;;
-        *) echo "Profile-$profile_id" ;;  # Generic format when API lookup fails
-    esac
-}
-
-### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION ListProfiles - List Available Filter Profiles -------------------- ###
-### ----------------------------- Using AHA-HTTP-Interface for profile data ---------------------------- ###
-### ----------------------------------------------------------------------------------------------------- ###
-
-ListProfiles() {
-    echo "Retrieving available filter profiles from Fritz!Box..."
-    echo ""
-    
-    # Get a valid SID for AHA interface
-    getSID
-    
-    if [ -z "$SID" ]; then
-        echo "Error: Could not obtain session ID. Please check credentials."
-        return 1
-    fi
-    
-    echo "Available Filter Profiles:"
-    echo "=========================="
-    printf "%-8s %-25s %-50s\n" "Profile ID" "Profile Name" "Description"
-    echo "-------------------------------------------------------------------------------------"
-    
-    # Get profile data from kidPro endpoint
-    profile_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=kidPro&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-    
-    profiles_found=false
-    
-    if [ -n "$profile_data" ] && command -v jq &> /dev/null; then
-        # Try to extract profiles from JSON structure first
-        profiles=$(echo "$profile_data" | jq -r '.data.profiles[]? | "\(.id)|\(.name)|\(.description // .desc // "No description")"' 2>/dev/null)
-        
-        if [ -z "$profiles" ]; then
-            profiles=$(echo "$profile_data" | jq -r '.data.kidProfiles[]? | "\(.id)|\(.name)|\(.desc // .description // "No description")"' 2>/dev/null)
-        fi
-        
-        if [ -z "$profiles" ]; then
-            profiles=$(echo "$profile_data" | jq -r '.data.filter[]? | "\(.id)|\(.name)|\(.description // .desc // "No description")"' 2>/dev/null)
-        fi
-        
-        # If JSON parsing didn't work, try extracting from filtprof pattern
-        if [ -z "$profiles" ]; then
-            echo "Trying to extract profiles using filtprof pattern..."
-            
-            # Try kidPro endpoint first (where you found the filtprof pattern)
-            kidpro_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=kidPro&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-            
-            # Start with standard profiles
-            temp_profiles="1|Standard|Unrestricted internet access (default)\n2|Guest|Guest access with restricted applications\n3|Unrestricted|Unrestricted access profile\n"
-            
-            if [ -n "$kidpro_data" ]; then
-                # Look for filtprof pattern (e.g., filtprof6398)
-                filtprof_matches=$(echo "$kidpro_data" | grep -o "filtprof[0-9]\{4,\}" | sort -u)
-                
-                for filtprof_entry in $filtprof_matches; do
-                    # Extract the profile ID from filtprofXXXX
-                    profile_id=$(echo "$filtprof_entry" | sed 's/filtprof//')
-                    
-                    # Skip standard profiles (1, 2, 3)
-                    if [ "$profile_id" != "1" ] && [ "$profile_id" != "2" ] && [ "$profile_id" != "3" ]; then
-                        # Use a targeted approach to find the profile name associated with this specific filtprof
-                        # Look for the pattern: title="ProfileName" ... value="filtprofXXXX"
-                        profile_name=""
-                        
-                        # Method 1: Extract profile name from title attribute that appears before this filtprof
-                        # Split the HTML at this filtprof and look backwards for title attributes
-                        html_segment=$(echo "$kidpro_data" | grep -o "title=\"[^\"]*\"[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*</[^>]*>[^<]*<[^>]*>[^<]*$filtprof_entry" 2>/dev/null)
-                        
-                        if [ -n "$html_segment" ]; then
-                            profile_name=$(echo "$html_segment" | grep -o 'title="[^"]*"' | head -1 | sed 's/title="\([^"]*\)"/\1/')
-                        fi
-                        
-                        # Method 2: Extract profile name directly from the data-name attribute in the same row as filtprof
-                        if [ -z "$profile_name" ]; then
-                            # Look for the data-name attribute that appears in the same context as this filtprof
-                            # Since the HTML shows: data-name="ProfileName"...value="filtprofXXXX"
-                            
-                            # Extract the line/section containing this filtprof and get the data-name from it
-                            filtprof_line=$(echo "$kidpro_data" | tr '>' '\n' | grep -A 5 -B 5 "$filtprof_entry" | tr '\n' '>')
-                            
-                            if [ -n "$filtprof_line" ]; then
-                                # Extract data-name from this line
-                                profile_name=$(echo "$filtprof_line" | grep -o 'data-name="[^"]*"' | sed 's/data-name="\([^"]*\)"/\1/' | head -1)
-                            fi
-                            
-                            # If data-name approach didn't work, try a different method
-                            # Look for the pattern where the profile name appears before the filtprof in the HTML
-                            if [ -z "$profile_name" ]; then
-                                # Split HTML at this filtprof and look for the last title/data-name before it
-                                html_before=$(echo "$kidpro_data" | sed "s/$filtprof_entry.*//" | tail -c 200)
-                                profile_name=$(echo "$html_before" | grep -o 'data-name="[A-Za-z][^"]*"' | tail -1 | sed 's/data-name="\([^"]*\)"/\1/')
-                                
-                                # If still no luck, try title attribute
-                                if [ -z "$profile_name" ]; then
-                                    profile_name=$(echo "$html_before" | grep -o 'title="[A-Za-z][^"]*"' | tail -1 | sed 's/title="\([^"]*\)"/\1/')
-                                fi
-                            fi
-                        fi
-                        
-                        # Clean up the profile name and validate it
-                        if [ -n "$profile_name" ] && [ "$profile_name" != "Online-Zeit" ] && [ "$profile_name" != "Geteiltes Budget" ] && [ "$profile_name" != "Filter" ] && [ "$profile_name" != "Gesperrte Anwendungen" ]; then
-                            temp_profiles="$temp_profiles$profile_id|$profile_name|Custom profile\n"
-                        else
-                            # Fallback: show generic name with ID
-                            temp_profiles="$temp_profiles$profile_id|Custom-Profile-$profile_id|Custom profile\n"
-                        fi
-                    fi
-                done
-                
-                profiles=$(echo -e "$temp_profiles" | grep -v "^$" | sort -t'|' -k1,1n)
-            fi
-        fi
-        
-        if [ -n "$profiles" ]; then
-            profiles_found=true
-            
-            echo "$profiles" | while IFS='|' read -r id name desc; do
-                [ -z "$name" ] && name="Unnamed Profile"
-                [ -z "$desc" ] && desc="No description"
-                
-                # Clean up the fields
-                name=$(echo "$name" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-                desc=$(echo "$desc" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-                
-                # Truncate long descriptions
-                if [ ${#desc} -gt 50 ]; then
-                    desc="${desc:0:47}..."
-                fi
-                
-                printf "%-8s %-25s %-50s\n" "$id" "$name" "$desc"
-            done
-        fi
-    fi
-    
-    # Generic fallback method - only show standard profiles that exist on all Fritz!Box devices
-    if [ "$profiles_found" = false ]; then
-        echo "Could not retrieve custom profiles from API. Showing standard profiles only:"
-        echo ""
-        
-        # Only show the standard profiles that exist on all Fritz!Box devices
-        printf "%-8s %-25s %-50s\n" "1" "Standard" "Unrestricted internet access (default)"
-        printf "%-8s %-25s %-50s\n" "2" "Guest" "Guest access with restricted applications"
-        printf "%-8s %-25s %-50s\n" "3" "Unrestricted" "Unrestricted access profile"
-        
-        echo ""
-        echo "Note: Custom profiles may exist but could not be retrieved."
-        echo "      Custom profiles will show as 'Profile-ID' in device listings."
-        
-        profiles_found=true
-    fi
-    
-    if [ "$profiles_found" = false ]; then
-        echo "No custom profiles configured. Available standard profiles:"
-        echo ""
-        printf "%-8s %-25s %-50s\n" "1" "Standard" "Unrestricted internet access (default)"
-        printf "%-8s %-25s %-50s\n" "2" "Blocked" "No internet access"
-        echo ""
-        echo "Note: To create custom profiles, use the Fritz!Box web interface:"
-        echo "Internet > Filters > Parental Controls"
-    fi
-    
-    echo ""
-    echo "Usage with SETPROFILE:"
-    echo "  ./fritzBoxShell.sh SETPROFILE <device_name> <device_id> <profile_id>"
-    echo "  Example: ./fritzBoxShell.sh SETPROFILE \"AlexaBad\" \"2227\" \"6398\""
-    echo ""
-    echo "To get device IDs, use: ./fritzBoxShell.sh LISTDEVICES"
-    echo ""
-    echo "Standard Profile ID Reference:"
-    echo "  1    = Standard (unrestricted)"
-    echo "  2    = Guest (guest with restrictions)"
-    echo "  3    = Unrestricted (unrestricted)"
-    echo ""
-    echo "Custom profiles (if any) will show as 'Profile-ID' in device listings."
-    
-    # Logout the SID
-    wget -O /dev/null "http://$BoxIP/home/home.lua?sid=$SID&logout=1" &>/dev/null
-}
-
-### ----------------------------------------------------------------------------------------------------- ###
-### ---------------------- FUNCTION ListDevicesWithProfiles - Combined Information ------------------- ###
-### ----------------------------- Shows devices with their current profile assignments ----------------- ###
-### ----------------------------------------------------------------------------------------------------- ###
-
-ListDevicesWithProfiles() {
-    echo "Retrieving devices with profile assignments..."
-    echo ""
-    
-    # Get a valid SID
-    getSID
-    
-    if [ -z "$SID" ]; then
-        echo "Error: Could not obtain session ID for profile information"
-        echo "Falling back to basic device listing..."
-        ListAllDevices
-        return
-    fi
-    
-    # Get device and profile data
-    device_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=netDev&xhrId=all" "http://$BoxIP/data.lua" 2>/dev/null)
-    
-    if [ $? -ne 0 ] || [ -z "$device_data" ]; then
-        echo "Warning: Could not retrieve profile assignments"
-        echo "Showing basic device information..."
-        ListAllDevices
-        return
-    fi
-    
-    echo "Devices with Profile Assignments:"
-    echo "================================="
-    printf "%-20s %-17s %-15s %-16s %-16s %-10s\n" \
-        "Device Name" "MAC Address" "IP Address" "Device ID" "Profile Name" "Status"
-    echo "------------------------------------------------------------------------------------------------------"
-    
-    # Parse device data with jq if available
-    if command -v jq &> /dev/null; then
-        device_count=0
-        echo "$device_data" | jq -r '.data.active[]? | "\(.name // "Unknown")|\(.mac)|\(.UID // "N/A")|\(.state // "Unknown")"' 2>/dev/null | \
-        while IFS='|' read -r name mac device_uid status; do
-            # Get profile information by querying the device edit page
-            profile="Default"
-            dev_id="N/A"
-            ip="N/A"
-            
-            if [ -n "$device_uid" ] && [ "$device_uid" != "N/A" ] && [ "$device_uid" != "null" ]; then
-                dev_id="$device_uid"
-                
-                # Get profile information
-                device_profile_data=$(wget -q -O - --post-data "xhr=1&sid=$SID&page=edit_device&dev=$device_uid" "http://$BoxIP/data.lua" 2>/dev/null)
-                if [ -n "$device_profile_data" ]; then
-                    profile_selected=$(echo "$device_profile_data" | jq -r '.data.vars.dev.netAccess.kisi.profiles.selected // ""' 2>/dev/null)
-                    if [ -n "$profile_selected" ] && [ "$profile_selected" != "" ] && [ "$profile_selected" != "null" ]; then
-                        # Extract profile ID from filtprofXXXX format
-                        profile_id=$(echo "$profile_selected" | sed 's/filtprof//')
-                        profile=$(getProfileName "$profile_id")
-                    fi
-                    
-                    # Get IP address
-                    ip=$(echo "$device_profile_data" | jq -r '.data.vars.dev.ipv4.current.ip // "N/A"' 2>/dev/null)
-                fi
-            fi
-            # Truncate long names
-            if [ ${#name} -gt 20 ]; then
-                name="${name:0:17}..."
-            fi
-            if [ ${#profile} -gt 16 ]; then
-                profile="${profile:0:13}..."
-            fi
-            
-            # Clean up status - convert JSON to readable text
-            case "$status" in
-                *"globe_online"*) status="Online" ;;
-                *"led_green"*) status="Connected" ;;
-                *"globe_offline"*) status="Offline" ;;
-                *"led_red"*) status="Disconnected" ;;
-                *) status="Unknown" ;;
-            esac
-            
-            printf "%-20s %-17s %-15s %-16s %-16s %-10s\n" \
-                "$name" "$mac" "$ip" "$dev_id" "$profile" "$status"
-            device_count=$((device_count + 1))
-        done
-        
-        if [ $device_count -eq 0 ]; then
-            echo "No active devices found with profile information."
-            echo "This might indicate that parental controls are not configured."
-        fi
-    else
-        echo "jq not available - showing basic device list instead"
-        echo "Install jq for enhanced profile information: sudo apt-get install jq"
-        echo ""
-        ListAllDevices
-    fi
-    
-    # Logout the SID
-    wget -O /dev/null "http://$BoxIP/home/home.lua?sid=$SID&logout=1" &>/dev/null
-}
-
 
 ### ----------------------------------------------------------------------------------------------------- ###
 ### ------------------------------ FUNCTION to readout misc from data.lua ------------------------------- ###
@@ -3230,7 +2908,7 @@ DisplayArguments() {
 	echo "| BACKUP          | <password>                | Parameter <password> to define a password for your conf file                |"
 	echo "| SENDSMS         | <NUMBER> and <MESSAGE>    | ALPHA - NOT TESTED YET                                                      |"
 	echo "| KIDS            | userid and true|false     | Block / unblock internet access for certain machine                         |"
-	echo "| SETPROFILE      | dev devname profile       | Put a device (name and id) into a profile                                   |"
+	echo "| SETPROFILE      | <device> and <profile>    | Put a device (name, MAC, IP or LAN-Dev-ID) into a profile (name or ID)      |"
 	echo "| WOL             | <MAC-ADDRESS>             | Send a Wake-On-LAN request to a ethernet device                             |"
 	echo "| LISTDEVICES     |                           | List all known devices with name, MAC, IP, device ID and profile info       |"
 	echo "| LISTPROFILES    |                           | List available filter profiles for use with SETPROFILE                      |"
@@ -3380,7 +3058,7 @@ else
     elif [ "$option1" = "KIDS" ]; then
         SetInternet "$option2" "$option3";
     elif [ "$option1" = "SETPROFILE" ]; then
-    	SetProfile "$option2" "$option3";
+    	SetProfile "$option2" "$option3" "$option4";
 	elif [ "$option1" = "BACKUP" ]; then
         confBackup "$option2";
 	elif [ "$option1" = "SENDSMS" ]; then
