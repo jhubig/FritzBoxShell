@@ -2738,7 +2738,74 @@ Reboot() {
 ### ------------------------- FUNCTION FritzBox Conf Backup - TR-064 Protocol --------------------------- ###
 ### ----------------------------------------------------------------------------------------------------- ###
 
+# Encrypted TR-064 request, necessary for the token of the second factor authentication and the backup password
+# Parameters: location, service, action, XML of the action arguments (optional), token (optional)
+secureRequest() {
+	local header=""
+	[ -n "$5" ] && header="<s:Header><avm:token xmlns:avm='avm.de' s:mustUnderstand='1'>$5</avm:token></s:Header>"
+
+	curl -s -k -m 60 --anyauth -u "$BoxUSER:$BoxPW" "https://$BoxIP:$securityPort$1" \
+		-H 'Content-Type: text/xml; charset="utf-8"' \
+		-H "SoapAction:$2#$3" \
+		-d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'>$header<s:Body><u:$3 xmlns:u='$2'>$4</u:$3></s:Body></s:Envelope>"
+}
+
+# Prints the content of an XML element. Parameter: name of the element
+xmlElement() {
+	tr -d '\r\n' | sed -n "s/.*<$1>\([^<]*\)<.*/\1/p"
+}
+
+# Second factor authentication (X_AVM-DE_Auth): The user has to press a button on the Fritz!Box or to dial a code
+# The token for the following requests is stored in authToken
+confirmSecondFactor() {
+	local location="/upnp/control/x_auth" service="urn:dslforum-org:service:X_AVM-DE_Auth:1"
+	local response state methods code attempt curlStatus waited=0
+
+	for attempt in 1 2 3; do
+		response=$(secureRequest "$location" "$service" "SetConfig" "<NewAction>start</NewAction>")
+		curlStatus=$?
+		state=$(xmlElement "NewState" <<< "$response")
+		authToken=$(xmlElement "NewToken" <<< "$response")
+		[ -n "$state" ] && { [ "$state" != "waitingforauth" ] || [ -n "$authToken" ]; } && break
+		# No usable answer, e.g. because a previous confirmation is still active: end it and try again
+		if [ "$attempt" -lt 3 ]; then
+			secureRequest "$location" "$service" "SetConfig" "<NewAction>stop</NewAction>" "$authToken" > /dev/null
+			sleep 3
+		fi
+	done
+	if [ -z "$state" ] || { [ "$state" = "waitingforauth" ] && [ -z "$authToken" ]; }; then
+		echo "Error: The confirmation could not be started (state: ${state:-none}, error: $(xmlElement "errorCode" <<< "$response") $(xmlElement "errorDescription" <<< "$response"), curl: $curlStatus). Please try again in 2 minutes." >&2
+		return 1
+	fi
+	methods=$(xmlElement "NewMethods" <<< "$response")
+
+	if [ "$state" = "waitingforauth" ] && [ -n "$authToken" ]; then
+		echo "The Fritz!Box requires a confirmation for the backup. Please do one of the following within 2 minutes:"
+		[[ "$methods" == *button* ]] && echo "  - Press any button on the Fritz!Box"
+		code=$(sed -n 's/.*dtmf;\([^,;]*\).*/\1/p' <<< "$methods")
+		[ -n "$code" ] && echo "  - Dial $code on a phone connected to the Fritz!Box"
+
+		while [ "$state" = "waitingforauth" ] && [ "$waited" -lt 120 ]; do
+			sleep 2
+			waited=$((waited + 2))
+			state=$(secureRequest "$location" "$service" "GetState" "" "$authToken" | xmlElement "NewState")
+		done
+	fi
+
+	case "$state" in
+		authenticated) echo "Confirmed."; return 0 ;;
+		blocked) echo "Error: Too many attempts. The Fritz!Box blocks the confirmation for up to 60 minutes." >&2 ;;
+		anotherauthprocess) echo "Error: Another confirmation is already running. Please try again in 2 minutes." >&2 ;;
+		waitingforauth|stopped) echo "Error: The backup was not confirmed in time." >&2 ;;
+		*) echo "Error: The confirmation failed (state: ${state:-unknown})." >&2 ;;
+	esac
+	[ "$state" = "waitingforauth" ] && secureRequest "$location" "$service" "SetConfig" "<NewAction>stop</NewAction>" "$authToken" > /dev/null
+	return 1
+}
+
 confBackup() {
+		local securityPort authToken="" password arguments response errorCode downloadUrl file
+
 		# Check if credentials are configured
 		if [ "$BoxUSER" = "YourUser" ]; then
 			echo "Error: Please save your Fritz!Box credentials first: ./fritzBoxShell.sh SETCREDENTIALS"
@@ -2776,26 +2843,36 @@ confBackup() {
 			return
 		fi
 
+		password=$(sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' <<< "$option2")
+		arguments="<NewX_AVM-DE_Password>$password</NewX_AVM-DE_Password>"
+
 		# Get the config file URL from Fritz!Box
-		curlResponse=$(curl -s --connect-timeout 60 -k -m 60 --anyauth -u "$BoxUSER:$BoxPW" "https://$BoxIP:$securityPort$location" -H 'Content-Type: text/xml; charset="utf-8"' -H "SoapAction:$uri#$action" -d "<?xml version='1.0' encoding='utf-8'?><s:Envelope s:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/' xmlns:s='http://schemas.xmlsoap.org/soap/envelope/'><s:Body><u:$action xmlns:u='$uri'><NewX_AVM-DE_Password>$option2</NewX_AVM-DE_Password></u:$action></s:Body></s:Envelope>")
-		
-		# Extract download URL from response
-		downloadUrl=$(echo "$curlResponse" | grep -o 'https://[^<]*' | head -1)
-		
+		response=$(secureRequest "$location" "$uri" "$action" "$arguments")
+		errorCode=$(xmlElement "errorCode" <<< "$response")
+		if [ "$errorCode" = "866" ]; then # Second factor authentication required
+			confirmSecondFactor || return 1
+			response=$(secureRequest "$location" "$uri" "$action" "$arguments" "$authToken")
+			errorCode=$(xmlElement "errorCode" <<< "$response")
+		fi
+
+		downloadUrl=$(xmlElement "NewX_AVM-DE_ConfigFileUrl" <<< "$response" | sed 's/&amp;/\&/g')
 		if [ -z "$downloadUrl" ]; then
-			echo "Error: Could not extract download URL from Fritz!Box response"
-			echo "Full response: $curlResponse"
+			case "$errorCode" in
+				867) echo "Error: Too many attempts. The Fritz!Box blocks the confirmation for up to 60 minutes." >&2 ;;
+				868) echo "Error: Another confirmation is already running. Please try again in 2 minutes." >&2 ;;
+				*) echo "Error: The Fritz!Box did not create a backup (error ${errorCode:-unknown}: $(xmlElement "errorDescription" <<< "$response"))." >&2 ;;
+			esac
 			return 1
 		fi
 
 		# File Download
-		dt=$(date '+%Y%m%d_%H%M%S');
-		
-		curl -s -k "$downloadUrl" -o "$backupConfFolder${dt}_$backupConfFilename.export" --anyauth -u "$BoxUSER:$BoxPW"
-		if [ -e "${backupConfFolder}${dt}_${backupConfFilename}.export" ]; then
-    		echo "File successfully downloaded: ${backupConfFolder}${dt}_${backupConfFilename}.export"
+		file="$backupConfFolder$(date '+%Y%m%d_%H%M%S')_$backupConfFilename.export"
+		if ! curl -s -k -f -m 120 "$downloadUrl" -o "$file" --anyauth -u "$BoxUSER:$BoxPW" || ! head -n 1 "$file" | grep -a -q "CONFIGURATION EXPORT"; then
+			rm -f "$file"
+			echo "Error: The backup file could not be downloaded to $file." >&2
+			return 1
 		fi
-
+		echo "File successfully downloaded: $file"
 }
 
 ### ----------------------------------------------------------------------------------------------------- ###

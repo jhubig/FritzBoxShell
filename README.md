@@ -292,7 +292,8 @@ All devices and profiles are read with a few requests, independent of the number
 
 * Script will only work if device from where the script is called is in the same network (same WiFi, LAN or VPN connection)
 * Not possible to switch ON the Fritz!Repeater after it has been switched OFF. This only works on Fritz!Box if still 2,4Ghz or 5Ghz is active or VPN connection to Fritz!Box is established
-* IMPORTANT for the backup script: It is mandatory to have 2FA deactivated for your FritzBox. To deactivate you need to once save the backup manually in your FritzBox Webinterface. Then store the SID after you did the export and got promted with the 2FA. Then take this SID and execute the following on your terminal (afterwards the 2FA should have been disabled):
+* `BACKUP` works with the additional confirmation (2FA) of the FritzBox switched off and switched on. With 2FA you have to confirm each backup within 2 minutes: press any button on the FritzBox or dial the displayed code on a connected phone (analog, ISDN or DECT). The script waits for this and then saves the backup. A code from an authenticator app cannot be used here, because the TR-064 interface only offers button and phone.
+* `BACKUP` without confirmation, e.g. for cron jobs: This only works if 2FA is deactivated, which makes your FritzBox less secure. Newer FRITZ!OS versions may not allow it anymore. To deactivate it, save a backup manually in the FritzBox web interface and confirm it. Then run the following command with the SID of this session. The SID is the session ID of your login; you find it in the developer tools of your browser (network tab) as parameter `sid` of the requests to the FritzBox:
 
 `curl -d "xhr=1&page=support&twofactor=1&sid=YOUR_SID" http://fritz.box/data.lua`
 
