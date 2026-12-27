@@ -284,6 +284,31 @@ filtprof3     Unrestricted  Unrestricted
 filtprof6398  Kids-Safe     Personal
 ```
 
+### Sorting and output as CSV or JSON
+
+`LISTDEVICES`, `DEVICEPROFILES` and `LISTPROFILES` can be sorted with `-S` (`--sort`) and printed as CSV or JSON with `-O` (`--outputformat`). Both can be combined:
+
+```bash
+./fritzBoxShell.sh LISTDEVICES --sort ip
+./fritzBoxShell.sh DEVICEPROFILES --sort profile
+./fritzBoxShell.sh LISTDEVICES -O csv > devices.csv
+
+# Names of all active devices, sorted by IP address
+./fritzBoxShell.sh LISTDEVICES --sort ip -O json | jq -r '.[] | select(.active) | .name'
+```
+
+The column names are used for `--sort`, as CSV header and as JSON keys:
+
+| Command | Columns |
+|---------|---------|
+| `LISTDEVICES` | `index`, `name`, `mac`, `ip`, `interface`, `active`, `device_id`, `profile` |
+| `DEVICEPROFILES` | `name`, `mac`, `ip`, `device_id`, `profile_id`, `profile` |
+| `LISTPROFILES` | `profile_id`, `profile`, `type` |
+
+- When sorting, entries without a value are listed last and devices with the same value are sorted by name.
+- Values shown as `N/A` in the table are empty in CSV and `null` in JSON.
+- No profile is shown for entries without MAC address (VPN connections), because filter profiles don't apply to them.
+
 ### Performance
 
 All devices and profiles are read with a few requests, independent of the number of devices. Older FRITZ!OS versions don't include the profile in the device list. In this case one request per device is necessary, which can take some minutes.
