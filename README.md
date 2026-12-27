@@ -192,7 +192,7 @@ See also: [Device management and profiles](#device-management-and-profile-featur
 | DSL | STATE | Statistics for the DSL easily digestible by telegraf |
 | LINK | STATE | Statistics for the WAN DSL LINK easily digestible by telegraf |
 | LAN | STATE | Statistics for the LAN easily digestible by telegraf |
-| LAN | COUNT | Total number of connected devices through ethernet |
+| LAN | COUNT | Total number of active devices connected through ethernet. WiFi devices behind an access point that is not part of the Mesh are counted as well, because the Fritz!Box can't distinguish them |
 | IGDWAN | STATE | Statistics for the WAN LINK easily digestible by telegraf |
 | IGDDSL | STATE | Statistics for the DSL LINK easily digestible by telegraf |
 | IGDIP | STATE | Statistics for the DSL IP easily digestible by telegraf |
