@@ -305,7 +305,18 @@ The column names are used for `--sort`, as CSV header and as JSON keys:
 | `DEVICEPROFILES` | `name`, `mac`, `ip`, `device_id`, `profile_id`, `profile` |
 | `LISTPROFILES` | `profile_id`, `profile`, `type` |
 
-- When sorting, entries without a value are listed last and devices with the same value are sorted by name.
+How `--sort` works:
+
+- `ip`, `index`, `device_id` and `profile_id` are sorted by their numeric value, e.g. `192.168.178.20` before `192.168.178.100`.
+- `active` lists active devices first.
+- All other columns are sorted alphabetically, upper and lower case are treated the same.
+- Devices with the same value are sorted by name, e.g. within a profile with `--sort profile`.
+- Entries without a value (`N/A`) are always listed last.
+- Without `--sort` the order of the Fritz!Box is used. `index` (`No` in the table) is the number of the device in this order and doesn't change when sorting.
+- Only one column and ascending order are supported. For descending order use JSON: `./fritzBoxShell.sh LISTDEVICES --sort ip -O json | jq 'reverse'` (entries without a value are then listed first).
+
+Notes on the output:
+
 - Values shown as `N/A` in the table are empty in CSV and `null` in JSON.
 - No profile is shown for entries without MAC address (VPN connections), because filter profiles don't apply to them.
 
