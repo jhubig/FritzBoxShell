@@ -44,6 +44,7 @@ cd "$(dirname "$0")"
 # Example:
 # ./fritzBoxShell.sh --boxip 192.168.178.1 --boxuser foo --boxpw baa WLAN_2G 1
 POSITIONAL=()
+SortBy=""
 while [[ $# -gt 0 ]]; do
   key="$1"
 
@@ -80,6 +81,10 @@ while [[ $# -gt 0 ]]; do
     OutputFilter="$2"
     shift ; shift
     ;;
+    -S|--sort)
+    SortBy="${2:-(empty)}"
+    shift ; shift
+    ;;
     	--backupconffolder)
     backupConfFolder="$2"
     shift ; shift
@@ -96,6 +101,37 @@ while [[ $# -gt 0 ]]; do
 done
 
 set -- "${POSITIONAL[@]}" # restore positional parameters
+
+# Columns of the lists. These names are used for --sort, as CSV header and as JSON keys.
+listColumns() {
+  case "$1" in
+    LISTDEVICES) echo "index name mac ip interface active device_id profile" ;;
+    DEVICEPROFILES) echo "name mac ip device_id profile_id profile" ;;
+    LISTPROFILES) echo "profile_id profile type" ;;
+  esac
+}
+
+# csv, json and --sort are handled by the lists themselves, all other formats by the wrapper below
+ListFormat="table"
+if [ "$OutputFormat" = "csv" ] || [ "$OutputFormat" = "json" ]; then
+  ListFormat="$OutputFormat"
+  OutputFormat=""
+fi
+if [ "$ListFormat" != "table" ] || [ -n "$SortBy" ]; then
+  listColumnNames=$(listColumns "$1")
+  if [ -z "$listColumnNames" ]; then
+    echo "Error: --sort and the output formats csv and json are only supported for LISTDEVICES, DEVICEPROFILES and LISTPROFILES." >&2
+    exit 1
+  fi
+  if [ -n "$SortBy" ] && [[ " $listColumnNames " != *" $SortBy "* ]]; then
+    echo "Error: $1 can't be sorted by \"$SortBy\". Possible values: $listColumnNames" >&2
+    exit 1
+  fi
+  if [ "$ListFormat" != "table" ] && [ -n "$OutputFilter" ]; then
+    echo "Error: --outputfilter is not supported for the output formats csv and json." >&2
+    exit 1
+  fi
+fi
 
 # handle output format as wrapper to self
 if [ -n "$OutputFormat" ]; then
@@ -699,14 +735,58 @@ printTable() {
 	done
 }
 
-# Prints DEVICES for the output: with the profile name as additional field and without empty fields
+# Sorts lines from stdin by the column --sort, devices with the same value by name. Empty values are last.
+# Parameter: action
+sortList() {
+	if [ -z "$SortBy" ]; then
+		cat
+		return
+	fi
+	awk -F "$FS_CHAR" -v OFS="$FS_CHAR" -v columns="$(listColumns "$1")" -v by="$SortBy" '
+		BEGIN { n = split(columns, c, " "); for (i = 1; i <= n; i++) col[c[i]] = i }
+		{
+			key = $(col[by])
+			empty = (key == "") ? 1 : 0
+			if (by == "ip" && split(key, p, ".") == 4) key = sprintf("%03d%03d%03d%03d", p[1], p[2], p[3], p[4])
+			else if (by == "index" || by ~ /_id$/) { gsub(/[^0-9]/, "", key); key = sprintf("%015.0f", key) }
+			else if (by == "active") key = (key == "Yes") ? 0 : 1
+			print empty, key, (("name" in col) ? $(col["name"]) : ""), $0
+		}' | sort -s -f -t "$FS_CHAR" -k1,1 -k2,2 -k3,3 | cut -d "$FS_CHAR" -f 4-
+}
+
+# Prints lines from stdin as table, CSV or JSON. Parameters: action and header of the table
+printList() {
+	if [ "$ListFormat" = "table" ]; then
+		{
+			tr '|' '\037' <<< "$2"
+			sortList "$1" | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ for (i = 1; i <= NF; i++) if ($i == "") $i = "N/A"; print }'
+		} | printTable
+		return
+	fi
+
+	sortList "$1" | jq -R -s -r --arg columns "$(listColumns "$1")" --arg format "$ListFormat" '
+		($columns | split(" ")) as $keys
+		| split("\n") | map(select(length > 0) | split("\u001f"))
+		| if $format == "csv" then
+			($keys | join(",")), (.[] | @csv)
+		else
+			map(. as $row | reduce range($keys | length) as $i ({}; .[$keys[$i]] = (
+				$row[$i] | if . == "" then null
+				elif $keys[$i] == "index" then tonumber
+				elif $keys[$i] == "active" then . == "Yes"
+				else . end)))
+		end'
+}
+
+# Prints DEVICES for the output: with the profile name as additional field
 readableDevices() {
 	{ echo "$PROFILES"; echo "--"; echo "$DEVICES"; } | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '
 		!devices && $0 == "--" { devices = 1; next }
 		!devices { names[$1] = $2; next }
 		{
+			# VPN connections have no MAC address. The box reports the default profile for them, but does not apply it.
+			if ($3 == "") $8 = ""
 			$9 = ($8 in names) ? names[$8] : $8
-			for (i = 2; i <= 9; i++) if ($i == "") $i = "N/A"
 			$6 = ($6 == "1") ? "Yes" : "No"
 			print
 		}'
@@ -727,10 +807,9 @@ ListAllDevices() {
 	loadMissingProfiles
 	logoutSID
 
-	{
-		echo "No|Device Name|MAC Address|IP Address|Interface|Active|LAN-Dev-ID|Profile" | tr '|' '\037'
-		readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $1, $2, $3, $4, $5, $6, $7, $9 }'
-	} | printTable
+	readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $1, $2, $3, $4, $5, $6, $7, $9 }' | \
+		printList LISTDEVICES "No|Device Name|MAC Address|IP Address|Interface|Active|LAN-Dev-ID|Profile"
+	[ "$ListFormat" = "table" ] || return 0
 	echo ""
 	echo "Total devices: $(grep -c . <<< "$DEVICES")"
 }
@@ -740,16 +819,19 @@ ListDevicesWithProfiles() {
 	DEVICES=$(awk -F "$FS_CHAR" '$6 == "1"' <<< "$DEVICES")
 	if [ -z "$DEVICES" ]; then
 		logoutSID
-		echo "No active devices found."
+		if [ "$ListFormat" = "table" ]; then
+			echo "No active devices found."
+		else
+			printList DEVICEPROFILES < /dev/null
+		fi
 		return 0
 	fi
 	loadMissingProfiles
 	logoutSID
 
-	{
-		echo "Device Name|MAC Address|IP Address|LAN-Dev-ID|Profile ID|Profile" | tr '|' '\037'
-		readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $2, $3, $4, $7, $8, $9 }'
-	} | printTable
+	readableDevices | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ print $2, $3, $4, $7, $8, $9 }' | \
+		printList DEVICEPROFILES "Device Name|MAC Address|IP Address|LAN-Dev-ID|Profile ID|Profile"
+	[ "$ListFormat" = "table" ] || return 0
 	echo ""
 	echo "Active devices: $(grep -c . <<< "$DEVICES") (use LISTDEVICES to include offline devices)"
 }
@@ -763,10 +845,8 @@ ListProfiles() {
 	fi
 	logoutSID
 
-	{
-		echo "Profile ID|Profile Name|Type" | tr '|' '\037'
-		sort -t "$FS_CHAR" -k1.9n <<< "$PROFILES" | awk -F "$FS_CHAR" -v OFS="$FS_CHAR" '{ if ($3 == "") $3 = "N/A"; print }'
-	} | printTable
+	sort -t "$FS_CHAR" -k1.9n <<< "$PROFILES" | printList LISTPROFILES "Profile ID|Profile Name|Type"
+	[ "$ListFormat" = "table" ] || return 0
 	echo ""
 	echo "Usage: ./fritzBoxShell.sh SETPROFILE <device> <profile>"
 	echo "  <device>:  name, MAC address, IP address or LAN-Dev-ID (see LISTDEVICES)"
@@ -2956,6 +3036,13 @@ Supported command line options and their related environment value:
 Supported optional output format/filter:
   -O|--outputformat influx|graphite|mrtg
   -F|--outputfilter <regular expression>
+
+Only for LISTDEVICES, DEVICEPROFILES and LISTPROFILES:
+  -O|--outputformat csv|json
+  -S|--sort <column>
+     LISTDEVICES:    $(listColumns LISTDEVICES)
+     DEVICEPROFILES: $(listColumns DEVICEPROFILES)
+     LISTPROFILES:   $(listColumns LISTPROFILES)
 END
 
   exit 1

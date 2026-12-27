@@ -284,6 +284,42 @@ filtprof3     Unrestricted  Unrestricted
 filtprof6398  Kids-Safe     Personal
 ```
 
+### Sorting and output as CSV or JSON
+
+`LISTDEVICES`, `DEVICEPROFILES` and `LISTPROFILES` can be sorted with `-S` (`--sort`) and printed as CSV or JSON with `-O` (`--outputformat`). Both can be combined:
+
+```bash
+./fritzBoxShell.sh LISTDEVICES --sort ip
+./fritzBoxShell.sh DEVICEPROFILES --sort profile
+./fritzBoxShell.sh LISTDEVICES -O csv > devices.csv
+
+# Names of all active devices, sorted by IP address
+./fritzBoxShell.sh LISTDEVICES --sort ip -O json | jq -r '.[] | select(.active) | .name'
+```
+
+The column names are used for `--sort`, as CSV header and as JSON keys:
+
+| Command | Columns |
+|---------|---------|
+| `LISTDEVICES` | `index`, `name`, `mac`, `ip`, `interface`, `active`, `device_id`, `profile` |
+| `DEVICEPROFILES` | `name`, `mac`, `ip`, `device_id`, `profile_id`, `profile` |
+| `LISTPROFILES` | `profile_id`, `profile`, `type` |
+
+How `--sort` works:
+
+- `ip`, `index`, `device_id` and `profile_id` are sorted by their numeric value, e.g. `192.168.178.20` before `192.168.178.100`.
+- `active` lists active devices first.
+- All other columns are sorted alphabetically, upper and lower case are treated the same.
+- Devices with the same value are sorted by name, e.g. within a profile with `--sort profile`.
+- Entries without a value (`N/A`) are always listed last.
+- Without `--sort` the order of the Fritz!Box is used. `index` (`No` in the table) is the number of the device in this order and doesn't change when sorting.
+- Only one column and ascending order are supported. For descending order use JSON: `./fritzBoxShell.sh LISTDEVICES --sort ip -O json | jq 'reverse'` (entries without a value are then listed first).
+
+Notes on the output:
+
+- Values shown as `N/A` in the table are empty in CSV and `null` in JSON.
+- No profile is shown for entries without MAC address (VPN connections), because filter profiles don't apply to them.
+
 ### Performance
 
 All devices and profiles are read with a few requests, independent of the number of devices. Older FRITZ!OS versions don't include the profile in the device list. In this case one request per device is necessary, which can take some minutes.
