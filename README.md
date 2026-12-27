@@ -27,7 +27,91 @@ To change state of the LEDs in front of the Fritz!Box or activate the keylock (b
 
 Please raise an issue with your function you would like to add.
 
-### Become a part of it!
+## Table of Contents
+
+**Getting started**
+
+- [Installation](#installation)
+- [Saving username and password](#saving-username-and-password)
+- [Arguments and environment variables](#arguments-and-environment-variables)
+- [Testing your device](#testing-your-device)
+
+**[Actions](#actions)**
+
+- [WiFi](#wifi)
+- [Devices and filter profiles](#devices-and-filter-profiles)
+- [Internet and LAN](#internet-and-lan)
+- [VPN](#vpn)
+- [Telephony](#telephony)
+- [LEDs and buttons](#leds-and-buttons)
+- [Statistics and event log](#statistics-and-event-log)
+- [System and backup](#system-and-backup)
+- [Script](#script)
+
+**Details**
+
+- [WiFi channel width](#wifi-channel-width-support)
+- [Overview of connected WiFi clients](#overview-of-connected-wifi-clients)
+- [Device management and profiles](#device-management-and-profile-features)
+  - [Sorting and output as CSV or JSON](#sorting-and-output-as-csv-or-json)
+- [Backup of the configuration](#backup-of-the-configuration)
+
+**More**
+
+- [Notes](#notes)
+- [External links](#external-links)
+- [Donate](#donate)
+
+## Installation
+
+Head over to the Wiki pages to get all the information: https://github.com/jhubig/FritzBoxShell/wiki/Installation,-Configuration-&-First-test
+
+In short, the following packages need to be installed on your machine:
+
+```
+sudo apt-get install curl wget jq xmlstarlet
+```
+
+## Saving username and password
+
+```
+./fritzBoxShell.sh SETCREDENTIALS            # Fritz!Box
+./fritzBoxShell.sh SETCREDENTIALS Repeater   # Fritz!Repeater
+./fritzBoxShell.sh DELETECREDENTIALS         # Delete them again (Box or Repeater)
+```
+
+The credentials are saved outside of the script folder, so they are never committed to git:
+
+* macOS: login keychain
+* Linux: Secret Service, e.g. GNOME Keyring (`sudo apt-get install libsecret-tools`)
+* Without a keychain: `~/.config/fritzBoxShell/credentials`. This file is **not encrypted**, but only readable by your user.
+
+A keychain is often locked or not available in SSH sessions, cron jobs or services (e.g. iOS Shortcuts via SSH, telegraf). Use the file there: `./fritzBoxShell.sh SETCREDENTIALS Box FILE`. Run the command as the same user which runs the script.
+
+Username and password in `fritzBoxShellConfig.sh` are still supported, so existing setups keep working. Saved credentials take precedence over this file. It is not recommended for passwords, because they are stored in clear text and the file is tracked by git. All other settings (IP addresses, backup folder and filename) are still configured there.
+
+## Arguments and environment variables
+
+You can use variables or arguments. However, arguments are visible in the process list and are therefore not recommended for passwords.
+
+If these arguments or environment variables are not set, then the saved credentials (see above) and finally the values from the fritzBoxShellConfig.sh are used.
+
+Here an example (This will enable the 2.4 Ghz network on the box with the following IP):
+
+`./fritzBoxShell.sh --boxip 192.168.178.1 --boxuser foo --boxpw baa WLAN_2G 1`
+
+| Environment | Argument | Description |
+|---|---|---|
+| BoxIP | --boxip | IP or DNS of FritzBox |
+| BoxUSER | --boxuser | Username |
+| BoxPW | --boxpw | Login password for user. |
+| RepeaterIP | --repeaterip | IP or DNS of FritzRepeater |
+| RepeaterUSER | --repeateruser | Usually on Fritz!Repeater no User is existing. Can be left empty. |
+| RepeaterPW | --repeaterpw | Password for user. |
+| backupConfFolder | --backupconffolder | Folder in which the backup is stored in case you create a backup of the FritzBox conf (see BACKUP param). The folder must exist and the value must end with `/`, e.g. `./bak/`. |
+| backupConfFilename | --backupconffilename | Name for the backup of the FritzBox conf (see BACKUP param), without `.export`. Date and time are always put in front of it: `--backupconffilename "192.168.178.1"` results in `20261003_131432_192.168.178.1.export`. |
+
+## Testing your device
 
 If you want to check out if your AVM device actually works with this script, you can do so by executing `fritzBoxShellTest.sh`. It prints for (almost) every Service/Action pair if they delivered data when called.
 
@@ -54,66 +138,16 @@ NewModelName        FRITZ!Box 6490 Cable (kdg)
 NewSoftwareVersion  141.06.87
 ```
 
-## Installing, configuring and first script execution
+## Actions
 
-Head over to the Wiki pages to get all the information: https://github.com/jhubig/FritzBoxShell/wiki/Installation,-Configuration-&-First-test
+All actions are called with `./fritzBoxShell.sh <Action> <Parameter>`, e.g. `./fritzBoxShell.sh WLAN_2G STATE`.
 
-Short summary also here - Following packages need to be installed on your machine:
+### WiFi
 
-```
-sudo apt-get install curl
-sudo apt-get install wget
-sudo apt-get install jq
-sudo apt-get install xmlstarlet
-```
-
-## Saving username and password
-
-```
-./fritzBoxShell.sh SETCREDENTIALS            # Fritz!Box
-./fritzBoxShell.sh SETCREDENTIALS Repeater   # Fritz!Repeater
-./fritzBoxShell.sh DELETECREDENTIALS         # Delete them again (Box or Repeater)
-```
-
-The credentials are saved outside of the script folder, so they are never committed to git:
-
-* macOS: login keychain
-* Linux: Secret Service, e.g. GNOME Keyring (`sudo apt-get install libsecret-tools`)
-* Without a keychain: `~/.config/fritzBoxShell/credentials`. This file is **not encrypted**, but only readable by your user.
-
-A keychain is often locked or not available in SSH sessions, cron jobs or services (e.g. iOS Shortcuts via SSH, telegraf). Use the file there: `./fritzBoxShell.sh SETCREDENTIALS Box FILE`. Run the command as the same user which runs the script.
-
-Username and password in `fritzBoxShellConfig.sh` are still supported, so existing setups keep working. Saved credentials take precedence over this file. It is not recommended for passwords, because they are stored in clear text and the file is tracked by git. All other settings (IP addresses, backup folder and filename) are still configured there.
-
-## Arguments/Enviroments
-
-You can use variables or arguments. However, arguments are visible in the process list and are therefore not recommended for passwords.
-
-If these arguments or environment variables are not set, then the saved credentials (see above) and finally the values from the fritzBoxShellConfig.sh are used.
-
-Here an example (This will enable the 2.4 Ghz network on the box with the following IP):
-
-`./fritzBoxShell.sh --boxip 192.168.178.1 --boxuser foo --boxpw baa WLAN_2G 1`
-
-| Enviroment | Argument | Description |
-|---|---|---|
-| BoxIP | --boxip | IP or DNS of FritzBox |
-| BoxUSER | --boxuser | Username |
-| BoxPW | --boxpw | Login password for user. |
-| RepeaterIP | --repeaterip | IP or DNS of FritzRepeater |
-| RepeaterUSER | --repeateruser | Usually on Fritz!Repeater no User is existing. Can be left empty. |
-| RepeaterPW | --repeaterpw | Password for user. |
-| backupConfFolder | --backupconffolder | Folder in which the backup is stored in case you create a backup of the FritzBox conf (see BACKUP param). The folder must exist and the value must end with `/`, e.g. `./bak/`. |
-| backupConfFilename | --backupconffilename | Name for the backup of the FritzBox conf (see BACKUP param), without `.export`. Date and time are always put in front of it: `--backupconffilename "192.168.178.1"` results in `20261003_131432_192.168.178.1.export`. |
-
-
-## Usage
-
-After the successful installation and setup following functions should be available.
+See also: [Overview of connected WiFi clients](#overview-of-connected-wifi-clients) and [WiFi channel width](#wifi-channel-width-support)
 
 | Action | Parameter | Description |
 | --- | --- | --- |
-| DEVICEINFO | STATE | Show information about your Fritz!Box like ModelName, SN, etc. |
 | WLAN_2G | 0 or 1 or STATE | Switching ON, OFF or checking the state of the 2,4 Ghz WiFi |
 | WLAN_2G  | STATISTICS | Statistics for the 2,4 Ghz WiFi including the channel width in MHz |
 | WLAN_2G | QRCODE | Show a qr code to connect to the 2,4 Ghz WiFi |
@@ -129,15 +163,69 @@ After the successful installation and setup following functions should be availa
 | WLAN | QRCODE | Show a qr code to connect to the 2,4 and 5 Ghz and Guest WiFi |
 | WLAN | CHANGECH and \<channel> | Change channel of the 2,4 and 5 Ghz WiFi to optional \<channel> |
 | WLAN | CLIENTS | Connected WiFi clients with signal strength, speed and channel width (also for WLAN_2G, WLAN_5G, WLAN_5G_CH2 and WLAN_GUEST) |
+| WLAN_5G_CH2 | STATISTICS | Statistics for the 2nd channel of the 5 Ghz WiFi easily digestible by telegraf |
+| SIGNAL_STRENGTH | 100,50,25,12 or 6 % | Set your signal strength (channel settings will then be set to manual) |
+| REPEATER | 0 | Switching OFF the WiFi of the Repeater |
+
+### Devices and filter profiles
+
+See also: [Device management and profiles](#device-management-and-profile-features)
+
+| Action | Parameter | Description |
+| --- | --- | --- |
+| LISTDEVICES | | List all known devices with name, MAC, IP, device ID and profile info |
+| DEVICEPROFILES | | Show devices with their current profile assignments |
+| LISTPROFILES | | List available filter profiles for use with SETPROFILE |
+| SETPROFILE | \<device> and \<profile> | Put a device (name, MAC, IP or LAN-Dev-ID) into a profile (name or ID) |
+| DEVICEBLOCK | \<device_name_or_IP> | Block internet access for a device using TR-064 HostFilter service |
+| DEVICEUNBLOCK | \<device_name_or_IP> | Unblock internet access for a device using TR-064 HostFilter service |
+| KIDS | userid and true\|false | Block / unblock internet access for certain machine |
 | COUNT | \<option> optional -withIP | Counts devices for \<option> (2.4 , 5, ETH, all) + lists optionally the IPs |
+| WOL | \<MAC-ADDRESS> | Send a Wake-On-LAN request to an ethernet device |
+
+### Internet and LAN
+
+| Action | Parameter | Description |
+| --- | --- | --- |
+| WAN | STATE | Statistics for the WAN easily digestible by telegraf |
+| WAN | RECONNECT | Ask for a new IP Address from your provider |
+| DSL | STATE | Statistics for the DSL easily digestible by telegraf |
+| LINK | STATE | Statistics for the WAN DSL LINK easily digestible by telegraf |
+| LAN | STATE | Statistics for the LAN easily digestible by telegraf |
+| LAN | COUNT | Total number of connected devices through ethernet |
+| IGDWAN | STATE | Statistics for the WAN LINK easily digestible by telegraf |
+| IGDDSL | STATE | Statistics for the DSL LINK easily digestible by telegraf |
+| IGDIP | STATE | Statistics for the DSL IP easily digestible by telegraf |
+
+### VPN
+
+| Action | Parameter | Description |
+| --- | --- | --- |
+| WIREGUARD_VPN | \<name> and 0 or 1 | Name of your connection in "" (e.g. "Test 1"). 0 (OFF) and 1 (ON) |
+| IPSEC_VPN | \<name> and 0 or 1 | Name of your connection in "" (e.g. "Test 1"). 0 (OFF) and 1 (ON) |
+
+### Telephony
+
+| Action | Parameter | Description |
+| --- | --- | --- |
+| OnTel | GetCallList and \<days> | e.g. OnTel GetCallList 7 for all calls of the last seven days |
+| SENDSMS | \<NUMBER> and \<MESSAGE> | ALPHA - NOT TESTED YET |
 | TAM | \<index> and GetInfo | e.g. TAM 0 GetInfo (gives info about answering machine) |
 | TAM | \<index> and ON or OFF | e.g. TAM 0 ON (switches ON the answering machine) |
 | TAM | \<index> and GetMsgs | e.g. TAM 0 GetMsgs (gives XML formatted list of messages) |
+
+### LEDs and buttons
+
+| Action | Parameter | Description |
+| --- | --- | --- |
 | LED | 0 or 1 | Switching ON (1) or OFF (0) the LEDs in front of the Fritz!Box |
 | LED_BRIGHTNESS | 1 or 2 or 3 | Setting the brightness of the LEDs in front of the Fritz!Box |
 | KEYLOCK | 0 or 1 | Activate (1) or deactivate (0) the Keylock (buttons de- or activated) |
-| SIGNAL_STRENGTH | 100,50,25,12 or 6 % | Set your signal strength (channel settings will then be set to manual) |
-| WIREGUARD_VPN | \<name> and 0 or 1 | Name of your connection in "" (e.g. "Test 1"). 0 (OFF) and 1 (ON) |
+
+### Statistics and event log
+
+| Action | Parameter | Description |
+| --- | --- | --- |
 | MISC_LUA | totalConnectionsWLAN | Number of total connected WLAN clients (incl. full Mesh) |
 | MISC_LUA | totalConnectionsWLAN2G | Number of total connected 2,4 Ghz WLAN clients (incl. full Mesh) |
 | MISC_LUA | totalConnectionsWLAN5G | Number of total connected 5 Ghz WLAN clients (incl. full Mesh) |
@@ -145,27 +233,25 @@ After the successful installation and setup following functions should be availa
 | MISC_LUA | totalConnectionsLAN | Number of total connected LAN clients (incl. full Mesh) |
 | MISC_LUA | ReadLog | Readout of the event log on the console |
 | MISC_LUA | ResetLog | Reset the event log	|
-| LAN | STATE | Statistics for the LAN easily digestible by telegraf |
-| LAN | COUNT | Total number of connected devices through ethernet |
-| DSL | STATE | Statistics for the DSL easily digestible by telegraf |
-| WAN | STATE | Statistics for the WAN easily digestible by telegraf |
-| WAN | RECONNECT | Ask for a new IP Address from your provider |
-| LINK | STATE | Statistics for the WAN DSL LINK easily digestible by telegraf |
-| IGDWAN | STATE | Statistics for the WAN LINK easily digestible by telegraf |
-| IGDDSL | STATE | Statistics for the DSL LINK easily digestible by telegraf |
-| IGDIP | STATE | Statistics for the DSL IP easily digestible by telegraf |
-| REPEATER | 0 | Switching OFF the WiFi of the Repeater |
+
+### System and backup
+
+See also: [Backup of the configuration](#backup-of-the-configuration)
+
+| Action | Parameter | Description |
+| --- | --- | --- |
+| DEVICEINFO | STATE | Show information about your Fritz!Box like ModelName, SN, etc. |
 | REBOOT | Box or Repeater | Rebooting your Fritz!Box or Fritz!Repeater |
 | UPNPMetaData | STATE or \<filename> | Full unformatted output of tr64desc.xml to console or file |
 | IGDMetaData | STATE or \<filename> | Full unformatted output of igddesc.xml to console or file |
-| BACKUP | <password_for_backup> | Parameter <password> to define a password for your conf file |
-| KIDS | userid and true|false | Block / unblock internet access for certain machine |
-| SETPROFILE | \<device> and \<profile> | Put a device (name, MAC, IP or LAN-Dev-ID) into a profile (name or ID) |
-| LISTDEVICES | | List all known devices with name, MAC, IP, device ID and profile info |
-| LISTPROFILES | | List available filter profiles for use with SETPROFILE |
-| DEVICEPROFILES | | Show devices with their current profile assignments |
-| DEVICEBLOCK | \<device_name_or_IP> | Block internet access for a device using TR-064 HostFilter service |
-| DEVICEUNBLOCK | \<device_name_or_IP> | Unblock internet access for a device using TR-064 HostFilter service |
+| BACKUP | \<password> | Save the configuration, \<password> protects the conf file |
+
+### Script
+
+See also: [Saving username and password](#saving-username-and-password)
+
+| Action | Parameter | Description |
+| --- | --- | --- |
 | SETCREDENTIALS | Box or Repeater, optional FILE | Save username and password in the system keychain (or in a file with FILE) |
 | DELETECREDENTIALS | Box or Repeater | Delete the saved username and password |
 | VERSION | \<N/A> | Version of the fritzBoxShell.sh |
@@ -324,14 +410,36 @@ Notes on the output:
 
 All devices and profiles are read with a few requests, independent of the number of devices. Older FRITZ!OS versions don't include the profile in the device list. In this case one request per device is necessary, which can take some minutes.
 
-### Notes:
+## Backup of the configuration
+
+```bash
+./fritzBoxShell.sh BACKUP <password>
+```
+
+Folder and file name can be changed, see [Arguments and environment variables](#arguments-and-environment-variables). `BACKUP` works with the additional confirmation (2FA) of the FritzBox switched off and switched on.
+
+### Backup with confirmation (2FA)
+
+You have to confirm each backup within 2 minutes: press any button on the FritzBox or dial the displayed code on a connected phone (analog, ISDN or DECT). The script waits for this and then saves the backup. A code from an authenticator app cannot be used here, because the TR-064 interface only offers button and phone.
+
+### Backup without confirmation, e.g. for cron jobs
+
+This only works if 2FA is deactivated, which makes your FritzBox less secure. Newer FRITZ!OS versions may not allow it anymore.
+
+To deactivate it:
+
+1. Save a backup manually in the FritzBox web interface and confirm it.
+2. Find the SID of this session. The SID is the session ID of your login; you find it in the developer tools of your browser (network tab) as parameter `sid` of the requests to the FritzBox.
+3. Run the following command with this SID:
+
+```bash
+curl -d "xhr=1&page=support&twofactor=1&sid=YOUR_SID" http://fritz.box/data.lua
+```
+
+## Notes
 
 * Script will only work if device from where the script is called is in the same network (same WiFi, LAN or VPN connection)
 * Not possible to switch ON the Fritz!Repeater after it has been switched OFF. This only works on Fritz!Box if still 2,4Ghz or 5Ghz is active or VPN connection to Fritz!Box is established
-* `BACKUP` works with the additional confirmation (2FA) of the FritzBox switched off and switched on. With 2FA you have to confirm each backup within 2 minutes: press any button on the FritzBox or dial the displayed code on a connected phone (analog, ISDN or DECT). The script waits for this and then saves the backup. A code from an authenticator app cannot be used here, because the TR-064 interface only offers button and phone.
-* `BACKUP` without confirmation, e.g. for cron jobs: This only works if 2FA is deactivated, which makes your FritzBox less secure. Newer FRITZ!OS versions may not allow it anymore. To deactivate it, save a backup manually in the FritzBox web interface and confirm it. Then run the following command with the SID of this session. The SID is the session ID of your login; you find it in the developer tools of your browser (network tab) as parameter `sid` of the requests to the FritzBox:
-
-`curl -d "xhr=1&page=support&twofactor=1&sid=YOUR_SID" http://fritz.box/data.lua`
 
 ## External Links
 
@@ -344,6 +452,7 @@ Here you can find more information on TR-064 protocol and the available actions 
 
 AVM, FRITZ!, Fritz!Box and the FRITZ! logo are registered trademarks of AVM GmbH - https://avm.de/
 
-## donate
+## Donate
+
 <a href="https://paypal.me/jhubig/"><img src="https://github.com/andreostrovsky/donate-with-paypal/blob/master/blue.svg" height="30"></a>  
 If you like this project — or just feeling generous, consider buying me a beer. Cheers! :beers:
